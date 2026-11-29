@@ -216,6 +216,7 @@ class MetricsAggregator:
                 "fully_async/count/stale_trajectory_processed",
                 "fully_async/count/current_param_version",
                 "fully_async/count/dropped_stale_samples",
+                "fully_async/count/filtered_groups",
                 "training/global_step",  # TODO change name to: total_step
                 # End-of-sync-cycle snapshot, not a per-micro-step quantity to average.
                 "dynamic_resource/mq_size",
