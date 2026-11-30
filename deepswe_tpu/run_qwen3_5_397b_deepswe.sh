@@ -3,16 +3,16 @@
 #
 # Trainer defaults follow the no-drop 64K configuration measured on the standalone trainer benchmark (128 TPU v7x
 # chips / 256 TensorCores, graph_trainer, TP=1, CP=2 Ulysses, DP_shard=128, EP=8 Ring-of-Experts with chunked no-drop
-# overflow at capacity factor 3.0 and 2 token chunks, global FFD packing into 65536-token rows, Gated DeltaNet CP
-# all_to_all, bf16 params + fp32 masters + CPU optimizer offload, bf16 gradient reduce-scatter): 118.9 s/step versus
-# 181.9 s for the previous CP=4 / capacity-bounded / per-rank-packing defaults. Rollout: 64 x 2x2x1 replicas = 256 chips
+# overflow at capacity factor 3.0 and 2 token chunks, per-rank FFD packing into 65536-token rows balanced across ranks
+# by verl's trainer.balance_batch, Gated DeltaNet CP all_to_all, bf16 params + fp32 masters + CPU optimizer offload,
+# bf16 gradient reduce-scatter). The benchmark's 118.9 s/step (versus 181.9 s for the previous CP=4 /
+# capacity-bounded defaults) used an experimental cross-rank packing planner that is not included here; a TPU A/B of
+# balance_batch versus that planner is pending. Rollout: 64 x 2x2x1 replicas = 256 chips
 # / 512 TensorCores with on-load online FP8 MoE quantization and dummy weight load. 64k context (8k prompt + 56k
 # response), GRPO-LOO, wait off-policy, lookahead sandbox warming.
 #
 # Companion changes (older images ignore the new knobs, see the notes next to each one):
 #   - VERL_TPU_EP_OVERFLOW_MODE=chunked needs the torchtitan RoE no-drop overflow-chunks change.
-#   - VERL_TPU_GLOBAL_PACK=1 needs the verl global-pack planner (verl/utils/global_pack.py) and the
-#     verl-hardware-plugin change that packs each rank with the same aligned FFD.
 #
 # Delegates launcher wiring and Hydra overrides to run_qwen3_5_35b_deepswe.sh.
 
@@ -87,14 +87,12 @@ export TT_SPLASH_MAX_COMPUTE_BLOCK="${TT_SPLASH_MAX_COMPUTE_BLOCK:-1024}"
 export SPLASH_MAX_BLOCK_SIZE="${SPLASH_MAX_BLOCK_SIZE-1024}"
 export FROZEN_PARAM_REGEX="${FROZEN_PARAM_REGEX-moe.router.gate}"
 export GDN_ROW_SLOT_LEN="${GDN_ROW_SLOT_LEN:-}"
-# Global FFD packing: the controller assigns trajectories to DP ranks so that each rank's FFD packing into
-# VERL_TPU_BIN_SLOT_LEN-token rows needs as few micro-batches as possible (7 -> 5 per rank, row fill 0.58 -> 0.81 on
-# the benchmark). Needs the verl global-pack planner and the matching verl-hardware-plugin change; older verl ignores
-# VERL_TPU_GLOBAL_PACK and keeps the default seqlen balancing. With PPO_MINI_BATCH_SIZE < TRAIN_BATCH_SIZE the plan
-# holds per mini-batch only with actor.shuffle=False.
+# Static-bin packing: each DP rank packs its trajectories first-fit-decreasing into VERL_TPU_BIN_SLOT_LEN-token rows
+# (verl-hardware-plugin per-rank packing). Cross-rank balancing comes from verl's trainer.balance_batch=True (the
+# default; Karmarkar-Karp get_seqlen_balanced_partitions in the trainer's _balance_batch), which gives every rank a
+# similar workload before the engine packs it. The [tpu_pack] log line shows micro-batches per rank and the row fill.
 export USE_DYNAMIC_BSZ="${USE_DYNAMIC_BSZ:-True}"
 export VERL_TPU_BIN_SLOT_LEN="${VERL_TPU_BIN_SLOT_LEN:-65536}"
-export VERL_TPU_GLOBAL_PACK="${VERL_TPU_GLOBAL_PACK:-1}"
 
 # Sampler topology & online FP8 MoE quantization: 64 x 2x2x1 replicas (512 TensorCores = 256 TPU v7x chips).
 export NNODES_ROLLOUT="${NNODES_ROLLOUT:-64}"
@@ -189,5 +187,4 @@ exec bash "${SCRIPT_DIR}/run_qwen3_5_35b_deepswe.sh" \
   "++ray_kwargs.ray_init.runtime_env.env_vars.VLLM_RAY_EXTRA_ENV_VARS_TO_COPY='${VLLM_RAY_EXTRA_ENV_VARS_TO_COPY}'" \
   "++ray_kwargs.ray_init.runtime_env.env_vars.VERL_TPU_EP_OVERFLOW_MODE='${VERL_TPU_EP_OVERFLOW_MODE}'" \
   "++ray_kwargs.ray_init.runtime_env.env_vars.VERL_TPU_EP_CHUNK_DW_FP32='${VERL_TPU_EP_CHUNK_DW_FP32}'" \
-  "++ray_kwargs.ray_init.runtime_env.env_vars.VERL_TPU_GLOBAL_PACK='${VERL_TPU_GLOBAL_PACK}'" \
   "$@"
