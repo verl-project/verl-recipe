@@ -5,14 +5,18 @@
 # chips / 256 TensorCores, graph_trainer, TP=1, CP=2 Ulysses, DP_shard=128, EP=8 Ring-of-Experts with chunked no-drop
 # overflow at capacity factor 3.0 and 2 token chunks, per-rank FFD packing into 65536-token rows balanced across ranks
 # by verl's trainer.balance_batch, Gated DeltaNet CP all_to_all, bf16 params + fp32 masters + CPU optimizer offload,
-# bf16 gradient reduce-scatter). The benchmark's 118.9 s/step (versus 181.9 s for the previous CP=4 /
-# capacity-bounded defaults) used an experimental cross-rank packing planner that is not included here; a TPU A/B of
-# balance_batch versus that planner is pending. Rollout: 64 x 2x2x1 replicas = 256 chips
+# bf16 gradient reduce-scatter). With balance_batch the benchmark ran 121.4-147.7 s/step across 5 clusters (versus
+# 181.9 s for the previous CP=4 / capacity-bounded defaults), 1-3% faster than an experimental cross-rank packing planner
+# on the same clusters (same 5 micro-batches per rank). Rollout: 64 x 2x2x1 replicas = 256 chips
 # / 512 TensorCores with on-load online FP8 MoE quantization and dummy weight load. 64k context (8k prompt + 56k
 # response), GRPO-LOO, wait off-policy, lookahead sandbox warming.
 #
 # Companion changes (older images ignore the new knobs, see the notes next to each one):
-#   - VERL_TPU_EP_OVERFLOW_MODE=chunked needs the torchtitan RoE no-drop overflow-chunks change.
+#   - VERL_TPU_EP_OVERFLOW_MODE=chunked needs the torchtitan RoE no-drop overflow-chunks change
+#     (google-pytorch/torchtitan#253).
+#   - The benchmark numbers above also used Ring-of-Experts options that these defaults do not set
+#     (google-pytorch/torchtitan#243: VERL_TPU_EP_ROE_WINDOW_ROUTING / _SAVE_ROUTING_METADATA / _REDUCE_BLOCK_SIZE and
+#     graph_trainer save_regions / graph_split prefetch and pin options); their separate effect was not measured.
 #
 # Delegates launcher wiring and Hydra overrides to run_qwen3_5_35b_deepswe.sh.
 
