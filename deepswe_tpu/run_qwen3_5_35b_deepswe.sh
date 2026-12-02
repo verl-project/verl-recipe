@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # DeepSWE | Qwen3.5-35B-A3B | R2E-Gym + ReAct (uni-agent) | TorchTitan trainer + vLLM rollout | TPU v7x
 #
-# Defaults are tuned for TPU v7x (2x2x2 FSDP8 x CP2 Ulysses trainer + 6 x 2x2x1 EP8 FP8 rollout replicas, 64k context,
+# Defaults are tuned for TPU v7x (2x2x2 FSDP8 x CP2 Ulysses trainer + 6 x 2x2x1 TP2/EP1 FP8 rollout replicas, 64k context,
 # 16 issues x 16 attempts = 256 trajectories/step, prefix caching + 512-token KV blocks, fused EP MoE
 # kernel, on-device fp32 AdamW, Splash block size 1024, frozen MoE router gate, 0.998_1.002 rollout
 # correction band, vLLM async_scheduling disabled for tpu-sync stability).
@@ -37,8 +37,8 @@ export NNODES_TRAINER="${NNODES_TRAINER:-2}"
 export N_CHIPS_TRAINER="${N_CHIPS_TRAINER:-8}"
 export NNODES_ROLLOUT="${NNODES_ROLLOUT:-6}"
 export N_CHIPS_ROLLOUT="${N_CHIPS_ROLLOUT:-8}"
-export ROLLOUT_TENSOR_PARALLEL_SIZE="${ROLLOUT_TENSOR_PARALLEL_SIZE:-8}"
-export ROLLOUT_EXPERT_PARALLEL_SIZE="${ROLLOUT_EXPERT_PARALLEL_SIZE:-8}"
+export ROLLOUT_TENSOR_PARALLEL_SIZE="${ROLLOUT_TENSOR_PARALLEL_SIZE:-2}"
+export ROLLOUT_EXPERT_PARALLEL_SIZE="${ROLLOUT_EXPERT_PARALLEL_SIZE:-1}"
 export ROLLOUT_LOAD_FORMAT="${ROLLOUT_LOAD_FORMAT:-dummy}"
 export TENSOR_PARALLEL_SIZE="${TENSOR_PARALLEL_SIZE:-1}"
 export CONTEXT_PARALLEL_SIZE="${CONTEXT_PARALLEL_SIZE:-2}"
@@ -100,16 +100,15 @@ export STATIC_MICRO_BATCH_LEN="${STATIC_MICRO_BATCH_LEN-$((MICRO_BATCH_SIZE * MA
 export PAD_TO_LENGTH_BUCKET="${PAD_TO_LENGTH_BUCKET:-2048}"
 
 # Sampler, prefix caching, and overlap.
-export MAX_NUM_SEQS="${MAX_NUM_SEQS:-128}"
+export MAX_NUM_SEQS="${MAX_NUM_SEQS:-64}"
 export MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-8192}"
-export GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.8}"
+export GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.5}"
 export ENABLE_PREFIX_CACHING="${ENABLE_PREFIX_CACHING:-True}"
 VLLM_BLOCK_SIZE="${VLLM_BLOCK_SIZE-512}"
-# vLLM 0.32 enables async scheduling by default. With tpu-sync's in-flight weight updates (abort + pause + resume),
-# the scheduler and model runner can desync and gpu_model_runner._update_states raises
-# KeyError(req_data.all_token_ids[req_id]) -> EngineDeadError. Keep it off by default here.
-VLLM_ASYNC_SCHEDULING="${VLLM_ASYNC_SCHEDULING:-False}"
-export NUM_WARMUP_BATCHES="${NUM_WARMUP_BATCHES:-3}"
+# Async scheduling is safe with verl-hardware-plugin#197 merged; precompile hides step-1 compile behind warmup.
+VLLM_ASYNC_SCHEDULING="${VLLM_ASYNC_SCHEDULING:-True}"
+PRECOMPILE_TRAIN_STEP="${PRECOMPILE_TRAIN_STEP:-True}"
+export NUM_WARMUP_BATCHES="${NUM_WARMUP_BATCHES:-4}"
 # A prompt group sampled at step s that was dispatched at step d has span s - d + 1. With
 # max_off_policy_strategy=drop, groups whose span exceeds MAX_OFF_POLICY_THRESHOLD are dropped instead of trained
 # on ("wait" blocks sampling for them instead). NUM_WARMUP_BATCHES prefetched batches give spans up to
@@ -138,6 +137,10 @@ FROZEN_PARAM_REGEX="${FROZEN_PARAM_REGEX-moe.router.gate}"
 GDN_ROW_SLOT_LEN="${GDN_ROW_SLOT_LEN:-}"
 TPU_SYNC_VERIFY_PARITY="${TPU_SYNC_VERIFY_PARITY:-off}"
 TPU_SYNC_RELEASE_BUFFERS="${TPU_SYNC_RELEASE_BUFFERS:-True}"
+TPU_SYNC_RECEIVE_INTO_VLLM="${TPU_SYNC_RECEIVE_INTO_VLLM:-off}"
+export QUANTIZE_ON_LOAD_PREFIXES="${QUANTIZE_ON_LOAD_PREFIXES:-experts}"
+export TPU_SLICE_BUILDER_HEARTBEAT_INTERVAL="${TPU_SLICE_BUILDER_HEARTBEAT_INTERVAL:-30m}"
+export VLLM_RAY_EXTRA_ENV_VARS_TO_COPY="${VLLM_RAY_EXTRA_ENV_VARS_TO_COPY:-LIBTPU_INIT_ARGS,TPU_ACCELERATOR_TYPE,TPU_MOE_SKIP_PADDED_TOKENS,TPU_ENABLE_GDN_DYNAMIC_TILING,QUANTIZE_ON_LOAD_PREFIXES,TPU_SLICE_BUILDER_HEARTBEAT_INTERVAL}"
 # Advantage estimator: rloo (LOO mean, unscaled) or grpo_loo (LOO mean + LOO std scale, registered in deepswe.py).
 export ADV_ESTIMATOR="${ADV_ESTIMATOR:-grpo_loo}"
 # Rollout correction: token-level TIS paired with geometric-mean (seq_mean_k1) and symmetric K2 (seq_mean_k2)
@@ -170,11 +173,11 @@ if [[ "${ROLLOUT_IS}" != "null" ]]; then
 fi
 
 # Agent, tools, prompt and sandbox options (image mirror, network policy mode): see the file. Every Ray node reads it.
-TASK_CONFIG="${TASK_CONFIG:-${SCRIPT_DIR}/task_config_64k.yaml}"
-GATEWAY_COUNT="${GATEWAY_COUNT:-16}"
-# One agent session per decode slot (6 replicas x 128 = 768, or 1024 with lookahead).
+TASK_CONFIG="${TASK_CONFIG:-${SCRIPT_DIR}/task_config.yaml}"
+GATEWAY_COUNT="${GATEWAY_COUNT:-8}"
+# One agent session per decode slot + lookahead; ray_task distributes sessions across cluster CPUs.
 CONCURRENCY="${CONCURRENCY:-1024}"
-DISPATCH_MODE="${DISPATCH_MODE:-inline_async}"
+DISPATCH_MODE="${DISPATCH_MODE:-ray_task}"
 TRAJECTORY_SELECTION="${TRAJECTORY_SELECTION:-all}"
 AGENT_LOG_DIR="${AGENT_LOG_DIR:-/tmp/uni_agent_logs/${EXPERIMENT_NAME}}"
 MASK_UNFINISHED_EPISODE="${MASK_UNFINISHED_EPISODE:-False}"
@@ -226,7 +229,15 @@ OPTIMIZATION_OVERRIDES=(
   "++actor_rollout_ref.rollout.engine_kwargs.vllm.async_scheduling=${VLLM_ASYNC_SCHEDULING}"
   "++actor_rollout_ref.rollout.checkpoint_engine.engine_kwargs.tpu-sync.verify_parity=${TPU_SYNC_VERIFY_PARITY}"
   "++actor_rollout_ref.rollout.checkpoint_engine.engine_kwargs.tpu-sync.release_buffers_after_sync=${TPU_SYNC_RELEASE_BUFFERS}"
+  "++actor_rollout_ref.rollout.checkpoint_engine.engine_kwargs.tpu-sync.receive_into_vllm=${TPU_SYNC_RECEIVE_INTO_VLLM}"
+  "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.precompile_train_step=${PRECOMPILE_TRAIN_STEP}"
+  "++ray_kwargs.ray_init.runtime_env.env_vars.QUANTIZE_ON_LOAD_PREFIXES='${QUANTIZE_ON_LOAD_PREFIXES}'"
+  "++ray_kwargs.ray_init.runtime_env.env_vars.TPU_SLICE_BUILDER_HEARTBEAT_INTERVAL='${TPU_SLICE_BUILDER_HEARTBEAT_INTERVAL}'"
+  "++ray_kwargs.ray_init.runtime_env.env_vars.VLLM_RAY_EXTRA_ENV_VARS_TO_COPY='${VLLM_RAY_EXTRA_ENV_VARS_TO_COPY}'"
 )
+if [[ -n "${PYTHONPATH:-}" ]]; then
+  OPTIMIZATION_OVERRIDES+=("++ray_kwargs.ray_init.runtime_env.env_vars.PYTHONPATH='${PYTHONPATH}'")
+fi
 # Clear verl main's hard-coded no_enable_prefix_caching=True via null (dropped by vllm_async_server.py),
 # which works both before and after verl#8614 lands.
 if [[ "${ENABLE_PREFIX_CACHING}" == "True" ]]; then

@@ -128,7 +128,7 @@ export BYPASS_LOSS_TYPE="${BYPASS_LOSS_TYPE:-reinforce}"
 export STATIC_LOG_PROB_MICRO_BATCH_LEN="${STATIC_LOG_PROB_MICRO_BATCH_LEN:-}"
 
 # Agent & sandbox concurrency (1024 concurrent R2E-Gym trajectories = 64 x 16)
-export TASK_CONFIG="${TASK_CONFIG:-${SCRIPT_DIR}/task_config_64k.yaml}"
+export TASK_CONFIG="${TASK_CONFIG:-${SCRIPT_DIR}/task_config.yaml}"
 export GATEWAY_COUNT="${GATEWAY_COUNT:-16}"
 export CONCURRENCY="${CONCURRENCY:-1024}"
 export MASK_UNFINISHED_EPISODE="${MASK_UNFINISHED_EPISODE:-False}"
