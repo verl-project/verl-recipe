@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
 set -xeuo pipefail
 
-TRAIN_FILE=dapo-math-17k.parquet
-TEST_FILE=aime-2024.parquet
-CKPTS_DIR=./ckpt
-MODEL_ID=${MODEL_ID:-Qwen/Qwen3-30B-A3B}
-MODEL_PATH=Qwen3-30B-A3B
+TRAIN_FILE=${TRAIN_FILE:-dapo-math-17k.parquet}
+TEST_FILE=${TEST_FILE:-aime-2024.parquet}
+CKPTS_DIR=${CKPTS_DIR:-./ckpt_v1}
+MODEL_PATH=${MODEL_PATH:-Qwen3-30B-A3B}
 
 rollout_mode="async"
 rollout_name="vllm"
@@ -43,16 +42,14 @@ top_p=1.0
 top_k=-1
 val_top_p=0.7
 
-train_prompt_bsz=0
 gen_prompt_bsz=1
 n_resp_per_prompt=4
 train_prompt_mini_bsz=16
-total_rollout_steps=$(((32*100)))
 test_freq=25
-staleness_threshold=0.75
 
 trigger_parameter_sync_step=2
-partial_rollout=True
+train_prompt_bsz=$((train_prompt_mini_bsz * trigger_parameter_sync_step))
+total_training_steps=${TOTAL_TRAINING_STEPS:-100}
 enforce_eager=False
 nccl_timeout=7200
 
@@ -70,9 +67,13 @@ gen_tp=2
 fsdp_size=-1
 
 
-python3 -m recipe.fully_async_policy.fully_async_main \
-    --config-path=config \
-    --config-name='fully_async_ppo_trainer.yaml' \
+# V1 separate_async resumes partial rollouts and streams one PPO mini-batch at a time.
+# Queue 24 extra prompts (0.75 of a batch) ahead of the first 32-prompt training step.
+python3 -m verl.trainer.main_ppo \
+    trainer.v1.trainer_mode=separate_async \
+    trainer.v1.separate_async.parameter_sync_step=${trigger_parameter_sync_step} \
+    trainer.v1.separate_async.num_warmup_batches=0.75 \
+    transfer_queue.enable=True \
     data.train_files="${TRAIN_FILE}" \
     data.val_files="${TEST_FILE}" \
     data.prompt_key=prompt \
@@ -87,7 +88,8 @@ python3 -m recipe.fully_async_policy.fully_async_main \
     algorithm.adv_estimator=${adv_estimator} \
     algorithm.use_kl_in_reward=${use_kl_in_reward} \
     algorithm.kl_ctrl.kl_coef=${kl_coef} \
-    actor_rollout_ref.actor.fsdp_config.strategy=fsdp  \
+    algorithm.rollout_correction.bypass_mode=True \
+    actor_rollout_ref.actor.strategy=fsdp \
     actor_rollout_ref.nccl_timeout=${nccl_timeout} \
     actor_rollout_ref.actor.use_kl_loss=${use_kl_loss} \
     actor_rollout_ref.actor.kl_loss_coef=${kl_loss_coef} \
@@ -118,7 +120,7 @@ python3 -m recipe.fully_async_policy.fully_async_main \
     actor_rollout_ref.actor.entropy_coeff=0 \
     actor_rollout_ref.actor.grad_clip=1.0 \
     actor_rollout_ref.actor.loss_agg_mode=${loss_agg_mode} \
-    actor_rollout_ref.actor.ulysses_sequence_parallel_size=${sp_size} \
+    actor_rollout_ref.actor.fsdp_config.ulysses_sequence_parallel_size=${sp_size} \
     actor_rollout_ref.rollout.gpu_memory_utilization=0.7 \
     actor_rollout_ref.rollout.tensor_model_parallel_size=${gen_tp} \
     actor_rollout_ref.rollout.expert_parallel_size=${gen_tp} \
@@ -126,8 +128,8 @@ python3 -m recipe.fully_async_policy.fully_async_main \
     actor_rollout_ref.rollout.max_num_seqs=${max_num_seqs} \
     actor_rollout_ref.rollout.max_num_batched_tokens=$((max_prompt_length + max_response_length)) \
     actor_rollout_ref.rollout.enforce_eager=${enforce_eager} \
-    actor_rollout_ref.actor.use_torch_compile=False \
-    actor_rollout_ref.ref.use_torch_compile=False \
+    actor_rollout_ref.actor.fsdp_config.use_torch_compile=False \
+    actor_rollout_ref.ref.fsdp_config.use_torch_compile=False \
     actor_rollout_ref.rollout.temperature=${temperature} \
     actor_rollout_ref.rollout.top_p=${top_p} \
     actor_rollout_ref.rollout.top_k=${top_k} \
@@ -136,9 +138,10 @@ python3 -m recipe.fully_async_policy.fully_async_main \
     actor_rollout_ref.rollout.val_kwargs.top_k=${top_k} \
     actor_rollout_ref.rollout.val_kwargs.do_sample=True \
     actor_rollout_ref.rollout.val_kwargs.n=1 \
-    +actor_rollout_ref.rollout.engine_kwargs.vllm.enable_expert_parallel=True \
+    actor_rollout_ref.rollout.calculate_log_probs=True \
+    actor_rollout_ref.rollout.checkpoint_engine.backend=nccl \
     actor_rollout_ref.ref.fsdp_config.param_offload=${ref_offload} \
-    actor_rollout_ref.ref.ulysses_sequence_parallel_size=${sp_size} \
+    actor_rollout_ref.ref.fsdp_config.ulysses_sequence_parallel_size=${sp_size} \
     actor_rollout_ref.actor.fsdp_config.fsdp_size=${fsdp_size} \
     actor_rollout_ref.ref.fsdp_config.forward_prefetch=False \
     actor_rollout_ref.rollout.name=${rollout_name} \
@@ -149,20 +152,17 @@ python3 -m recipe.fully_async_policy.fully_async_main \
     +reward.reward_kwargs.overlong_buffer_cfg.penalty_factor=${overlong_penalty_factor} \
     +reward.reward_kwargs.overlong_buffer_cfg.log=False \
     +reward.reward_kwargs.max_resp_len=${max_response_length} \
-    trainer.logger=['console'] \
+    'trainer.logger=["console"]' \
     trainer.val_before_train=False \
     trainer.test_freq="${test_freq}" \
     trainer.save_freq=50 \
     trainer.resume_mode=auto \
     trainer.nnodes="${n_nodes_train}" \
     trainer.n_gpus_per_node="${n_gpus_training}" \
-    rollout.nnodes="${n_nodes_rollout}" \
-    rollout.n_gpus_per_node="${n_gpus_rollout}" \
-    rollout.total_rollout_steps="${total_rollout_steps}" \
+    actor_rollout_ref.rollout.nnodes="${n_nodes_rollout}" \
+    actor_rollout_ref.rollout.n_gpus_per_node="${n_gpus_rollout}" \
     trainer.total_epochs=10 \
-    trainer.total_training_steps=100 \
+    trainer.total_training_steps="${total_training_steps}" \
     trainer.default_local_dir="${CKPTS_DIR}" \
-    async_training.staleness_threshold="${staleness_threshold}" \
-    async_training.trigger_parameter_sync_step="${trigger_parameter_sync_step}" \
-    async_training.partial_rollout="${partial_rollout}" \
-    trainer.device=npu
+    trainer.device=npu \
+    "$@"
