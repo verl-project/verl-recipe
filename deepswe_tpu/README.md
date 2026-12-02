@@ -157,20 +157,31 @@ done
 By default, `GKEAgentSandbox` configures every `SandboxTemplate` with `networkPolicyManagement: Managed` and an empty `networkPolicy` (`{ingress: [], egress: []}`), blocking all ingress and egress traffic (including public internet, internal cluster services, and cloud metadata endpoints) while keeping pod loopback (`localhost`) and Kubernetes API `pods/exec` working. To use a different policy, or `Unmanaged` mode on a cluster whose namespace NetworkPolicy already isolates the sandboxes, set `sandbox.sandbox_kwargs` in [`task_config.yaml`](./task_config.yaml).
 
 ### How it should look
-- **CRDs & Controller**: `sandboxes.agents.x-k8s.io`, `sandboxtemplates.extensions.agents.x-k8s.io`, `sandboxwarmpools.extensions.agents.x-k8s.io`, and `sandboxclaims.extensions.agents.x-k8s.io` installed in the cluster, with `agent-sandbox-controller` running in `agent-sandbox-system`.
-- **RBAC (`Role` + `RoleBinding`)**: In the namespace where your Ray pods run (e.g., `default`), the ServiceAccount used by your Ray pods (`${RAY_SERVICE_ACCOUNT:-default}`) must have `get`, `list`, `watch`, `create`, `update`, `patch`, `delete` on `pods`, `services`, `sandboxes`, `sandboxtemplates`, `sandboxwarmpools`, and `sandboxclaims`, plus `get` and `create` on `pods/exec` and `pods/log`.
+- **CRDs & Controller**: `sandboxes.agents.x-k8s.io`, `sandboxtemplates.extensions.agents.x-k8s.io`, `sandboxwarmpools.extensions.agents.x-k8s.io`, and `sandboxclaims.extensions.agents.x-k8s.io` installed in the cluster and serving `v1beta1`, with `agent-sandbox-controller` running in `agent-sandbox-system` **with `--extensions`** (that flag turns on the template, warm-pool and claim controllers; without it `SandboxClaim`s never become ready).
+- **Controller version**: any release that serves `v1beta1` (`v0.5.0` or newer); our TPU v7x clusters run `v1.0.4`. The image installs the agent-sandbox Python clients pinned in `uni-agent/docs/source/concepts/sandbox.md` (`9afee70`), which call `extensions.agents.x-k8s.io/v1beta1` and set `spec.warmPoolRef`; older releases such as `v0.2.1` only serve `v1alpha1`, so every claim fails.
+- **Controller sizing**: one run keeps about 1,000 working and 600 warm sandboxes. The release manifest runs one replica with no resource requests and a throttled API client; our clusters run 2 replicas with 8-24 CPU and 16-32 GiB and raised worker counts (`TUNE_CONTROLLER=1` in the script below applies the same settings).
+- **RBAC (`Role` + `RoleBinding`)**: In the namespace where the sandboxes run (`SANDBOX_NAMESPACE`, e.g., `default`), the ServiceAccount used by your Ray pods (`${RAY_SERVICE_ACCOUNT:-default}`) must have `get`, `list`, `watch`, `create`, `update`, `patch`, `delete` on `pods`, `services`, `sandboxes`, `sandboxtemplates`, `sandboxwarmpools`, and `sandboxclaims`, plus `get` and `create` on `pods/exec` and `pods/log`.
 
 ### Suggested commands
-Check if the CRDs already exist, and install them if missing:
+[`setup_agent_sandbox.sh`](./setup_agent_sandbox.sh) does both steps below and checks the result: it installs the controller if it is missing (or lacks `v1beta1` / `--extensions`), applies the `Role` and `RoleBinding`, and runs `kubectl auth can-i` for the Ray ServiceAccount(s). Set `RAY_NAMESPACE` when the Ray pods run in another namespace, `TUNE_CONTROLLER=1` to size the controller for a full run, and `DRY_RUN=1` to validate without changes:
+```bash
+SANDBOX_NAMESPACE="${NAMESPACE}" RAY_NAMESPACE="${NAMESPACE}" RAY_SERVICE_ACCOUNTS="${RAY_SERVICE_ACCOUNT:-default}" \
+  bash deepswe_tpu/setup_agent_sandbox.sh
+```
+
+To do it by hand, check the CRDs and the controller, and install `sandbox-with-extensions.yaml` (core + extensions in one file) if they are missing or too old:
 ```bash
 kubectl get crd sandboxes.agents.x-k8s.io \
   sandboxtemplates.extensions.agents.x-k8s.io \
   sandboxwarmpools.extensions.agents.x-k8s.io \
-  sandboxclaims.extensions.agents.x-k8s.io || {
-  export AGENT_SANDBOX_VERSION="v0.2.1"
-  kubectl apply -f "https://github.com/kubernetes-sigs/agent-sandbox/releases/download/${AGENT_SANDBOX_VERSION}/manifest.yaml"
-  kubectl apply -f "https://github.com/kubernetes-sigs/agent-sandbox/releases/download/${AGENT_SANDBOX_VERSION}/extensions.yaml"
-}
+  sandboxclaims.extensions.agents.x-k8s.io \
+  -o custom-columns=NAME:.metadata.name,SERVED:'.spec.versions[?(@.served==true)].name'   # expect v1beta1
+kubectl -n agent-sandbox-system get deploy agent-sandbox-controller \
+  -o jsonpath='{.spec.template.spec.containers[0].image} {.spec.template.spec.containers[0].args}{"\n"}'   # expect --extensions
+
+export AGENT_SANDBOX_VERSION="v1.0.4"   # any release serving v1beta1 (v0.5.0+)
+kubectl apply -f "https://github.com/kubernetes-sigs/agent-sandbox/releases/download/${AGENT_SANDBOX_VERSION}/sandbox-with-extensions.yaml"
+kubectl -n agent-sandbox-system rollout status deploy/agent-sandbox-controller
 ```
 
 Apply the RBAC permissions in your target namespace:
