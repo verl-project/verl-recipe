@@ -320,7 +320,7 @@ kubectl exec -n "${NAMESPACE}" "${HEAD_POD}" -- ray status
 This recipe targets upstream `verl` `main` together with `verl-hardware-plugin` `main` (for TPU support) and `uni-agent`. See [`REQUIRED_VERL.txt`](./REQUIRED_VERL.txt). Advantage estimation defaults to `ADV_ESTIMATOR=grpo_loo` (registered in [`deepswe.py`](./deepswe.py); set `ADV_ESTIMATOR=rloo` for unscaled LOO), and rollout correction defaults to `ROLLOUT_IS=token` (`ROLLOUT_IS_THRESHOLD=5.0`) paired with `ROLLOUT_RS=seq_mean_k1,seq_mean_k2`.
 
 ### What it is for
-[`run_qwen3_5_35b_deepswe.sh`](./run_qwen3_5_35b_deepswe.sh) wires `uni-agent`'s `AgentFrameworkRolloutAdapter` (`ReActAgent` + `r2e_gym` + `GKEAgentSandbox`) into `verl`'s V1 async PPO/RLOO trainer (`verl/examples/tpu/grpo/run_qwen3_5_torchtitan.sh`). [`run_qwen3_5_397b_deepswe.sh`](./run_qwen3_5_397b_deepswe.sh) sets the validated defaults for `Qwen3.5-397B-A17B` at 64k context (`128` trainer chips `TP=1/CP=4/EP=8/DP_shard=64` with `PARAM_DTYPE=bfloat16`, `FP32_MASTER=True`, `OPTIMIZER_HOST_OFFLOAD=True`, and `64 x 2x2x1` FP8 MoE rollout replicas paired with [`task_config.yaml`](./task_config.yaml)) and delegates to `run_qwen3_5_35b_deepswe.sh`. It trains with decoupled PPO by default; set `BYPASS_MODE=True` to use the rollout's log-probs as `old_log_prob` and skip the trainer's forward-only pass, or keep the default and set `STATIC_LOG_PROB_MICRO_BATCH_LEN` (for example `131072`) to give that pass a larger static micro-batch.
+[`run_qwen3_5_35b_deepswe.sh`](./run_qwen3_5_35b_deepswe.sh) wires `uni-agent`'s `AgentFrameworkRolloutAdapter` (`ReActAgent` + `r2e_gym` + `GKEAgentSandbox`) into `verl`'s V1 async PPO/RLOO trainer (`verl/examples/tpu/grpo/run_qwen3_5_torchtitan.sh`). [`run_qwen3_5_397b_deepswe.sh`](./run_qwen3_5_397b_deepswe.sh) sets the validated defaults for `Qwen3.5-397B-A17B` at 64k context and delegates to `run_qwen3_5_35b_deepswe.sh`; see [Qwen3.5-397B-A17B](#qwen35-397b-a17b-tpu-v7x-640-chips-64k-context) below.
 
 ### How the launch command should look
 - Because `ray job submit` starts in `/app` with a clean environment on the head pod, pass your `export` statements inside `bash -c "..."` so both the shell script and `ray.init(runtime_env=...)` inherit them.
@@ -351,8 +351,34 @@ kubectl exec -n "${NAMESPACE}" "${HEAD_POD}" -- \
     export NODE_SELECTOR_KEY='cloud.google.com/gke-nodepool' &&
     export NODE_SELECTOR_VAL='sandbox-cpu-pool' &&
     exec bash /tmp/deepswe_src/verl/recipe/deepswe_tpu/run_qwen3_5_35b_deepswe.sh \
-      \"trainer.logger=['console','wandb']\" \
-      \"+ray_kwargs.ray_init.runtime_env.env_vars.PYTHONPATH='\${PYTHONPATH}'\"
+      \"trainer.logger=['console','wandb']\"
+  "
+```
+`PYTHONPATH` is forwarded to the Ray workers automatically when it is set.
+
+### Qwen3.5-397B-A17B (TPU v7x, 640 chips, 64k context)
+[`run_qwen3_5_397b_deepswe.sh`](./run_qwen3_5_397b_deepswe.sh) defaults to the best configuration validated end to end: a `128`-chip trainer (`NNODES_TRAINER=32`, graph_trainer, `TP=1/CP=2/EP=8/DP_shard=128`, no-drop chunked Ring-of-Experts overflow with window routing, `PARAM_DTYPE=bfloat16` + `FP32_MASTER=True` + host AdamW, `VERL_TPU_COMPILED_OPT_STEP=0`, Gated DeltaNet CP `all_to_all`, 65536-token packed rows balanced by `trainer.balance_batch`, forward parameter-gather prefetch and deferred reduce-scatter pins, train step precompiled during warmup) and `128 x 2x2x1` FP8 MoE rollout replicas (`NNODES_ROLLOUT=128`, TP8/EP8, async scheduling, `MAX_NUM_SEQS=64`, `MAX_NUM_BATCHED_TOKENS=32768`, `mamba_cache_mode=align`, DVFS p-state 7). Training uses bypass mode (rollout log-probs as `old_log_prob`), GRPO-LOO, a constant `2e-6` learning rate, `TRAIN_BATCH_SIZE=64 x ROLLOUT_N=16`, two warmup batches with `wait` off-policy handling, `CONCURRENCY=1024` agent sessions dispatched as Ray tasks (`DISPATCH_MODE=ray_task`, `GATEWAY_COUNT=32`), and validation on 70 samples before training and every 10 steps. Every default can be overridden from the environment.
+
+Measured with these defaults (39 steps): mean step time `319.6 s` for steps 2-39 (step 1 `513.7 s`), `update_actor` about `133 s`, and validation score on 70 samples `0.671` / `0.757` / `0.714` at steps 10 / 20 / 30. `MAX_NUM_BATCHED_TOKENS=32768` gave about 15% faster rollout per replica than 4096, and `mamba_cache_mode=align` about 5%.
+
+Required versions:
+- `verl-hardware-plugin` `main` at `35d486347` or later (precompiled train step #193, vLLM async scheduling fix #197) plus verl-project/verl-hardware-plugin#200 (forwards the `VERL_TPU_EP_*` knobs). On older plugin builds set `VLLM_ASYNC_SCHEDULING=False PRECOMPILE_TRAIN_STEP=False`.
+- `torchtitan` with google-pytorch/torchtitan#232, #244, #250 (64k Qwen3.5 graph-trainer kernels, memory policy, stacked Tokamax Splash tiles), #251 and #253 (no-drop chunked Ring-of-Experts overflow), #243 (window routing, `moe.roe_routing` save region, `graph_split` prefetch / pin options) and #252. Without #243 set `USE_ROE_GRAPH_OPTS=False` (the `graph_split` and `moe.roe_routing` overrides would fail option validation). Without #253 set `EP_CAPACITY_FACTOR=8.0 EP_TOKEN_CHUNKS=8`, otherwise tokens above capacity are dropped.
+
+Host memory: each rollout host runs a vLLM replica next to the agent-runner Ray tasks it is assigned, so give the rollout pods a large memory limit (about `850Gi` on TPU v7x hosts worked) and spread the agent-runner Ray tasks across nodes (Ray `SPREAD` scheduling) instead of packing them onto a few hosts, which otherwise run out of host memory.
+
+Launch (only data, sandbox and logging settings are needed; W&B is used when `WANDB_API_KEY` is set, TensorBoard otherwise):
+```bash
+kubectl exec -n "${NAMESPACE}" "${HEAD_POD}" -- \
+  ray job submit --address=http://127.0.0.1:8265 --no-wait -- \
+  bash -c "
+    cd /tmp/deepswe_src/verl &&
+    export PYTHONPATH='/tmp/deepswe_src/uni-agent:/tmp/deepswe_src/verl:/tmp/deepswe_src/verl-hardware-plugin:/torchtitan' &&
+    export VERL_ROOT='/tmp/deepswe_src/verl' RAY_DATA_HOME='/data/${USER_DIR}' &&
+    export TRAIN_FILE='/data/${USER_DIR}/data/r2e_gym/train.parquet' TEST_FILE='/data/${USER_DIR}/data/r2e_gym/test.parquet' &&
+    export SANDBOX_NAMESPACE='${NAMESPACE}' NODE_SELECTOR_KEY='cloud.google.com/gke-nodepool' NODE_SELECTOR_VAL='sandbox-cpu-pool' &&
+    export WANDB_API_KEY='${WANDB_API_KEY}' PROJECT_NAME='verl-tpu-deepswe' EXPERIMENT_NAME='qwen3_5_397b_deepswe' &&
+    exec bash /tmp/deepswe_src/verl/recipe/deepswe_tpu/run_qwen3_5_397b_deepswe.sh
   "
 ```
 
