@@ -623,3 +623,18 @@ This example uses this recipe's fully asynchronous trainer. The separate
 [`async_flow`](../async_flow/README.md) recipe implements a four-worker pipeline,
 and [`partial_rollout`](../partial_rollout/README.md) implements synchronous
 training with interrupted and resumed rollouts.
+
+### Optional filtering of complete prompt groups
+
+Both selectors default to disabled. With filtering disabled, the recipe uses the original processor, window accounting, queue termination semantics, and task error handling. Enable one selector in the rollout configuration.
+
+- Set `async_training.pass_rate_range=[0.2,0.8]` to admit groups whose fraction of binary rollout-side `acc` values falls inside this closed interval. For eight responses, two through six successes qualify.
+- To derive success labels from rollout rewards, also set `normalized_reward_threshold: {lower_bound: 0, upper_bound: 1, threshold: 0.85}` under `async_training`. Each normalized score at or above the threshold counts as one success.
+- Alternatively, set `async_training.normalized_reward_range` to `{lower_bound: 0, upper_bound: 1, min_range: 0.2}`. The group qualifies when its normalized maximum minus minimum reaches the configured minimum.
+
+Specify known bounds for the sum of token-level `rm_scores` per response. The sum includes every token column; non-response positions must contribute zero. Both reward comparisons use a tolerance of 1e-7 in normalized units. Filtering requires a complete group with rollout-side binary `acc` or, for reward-derived decisions, token-level `rm_scores` and preserves the original training rewards.
+
+Each new prompt consumes one candidate from the existing rollout budget, including prefetched prompts. A rejection releases one window slot for another candidate. The original window capacity and parameter synchronization schedule apply. Trainer can receive fewer full batches if candidates run out. Replacement work can overlap Trainer computation only when enough rollout capacity and time remain before the next batch is needed. Distributed timing and training quality require separate measurement.
+
+Use static resource allocation with filtering. Checkpointing uses the recipe's native dataloader state. In-flight candidates and queued groups have no lossless replay guarantee.
+The candidate cap applies to an uninterrupted run. On resume, the rollouter derives its step from Trainer progress, which does not record previously rejected candidates. Total candidates consumed across restarts can therefore exceed `rollout.total_rollout_steps`.
