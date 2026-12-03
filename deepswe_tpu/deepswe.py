@@ -21,6 +21,7 @@ in ``sandbox_lookahead.py``; the sandbox provider only supplies ``prewarm`` and 
 from __future__ import annotations
 
 import logging
+import math
 import os
 from collections import defaultdict
 from typing import Any
@@ -36,12 +37,16 @@ from verl.trainer.ppo.v1.trainer_base import TRAINER_REGISTRY, PPOTrainer
 from verl.trainer.ppo.v1.trainer_separate_async import PPOTrainerSeparateAsync
 from verl.trainer.ppo.v1.trainer_sync import PPOTrainerSync
 from verl.utils import tensordict_utils as tu
+from verl.utils.checkpoint.checkpoint_manager import find_latest_ckpt_path
 
 from .sandbox_lookahead import LookaheadBatches, PoolKey, WarmPools, sandbox_requests
 
 logger = logging.getLogger(__name__)
 
 _EVAL_BATCH = "eval"
+# Opt-in: start warming the first training batch (and the async warm-up batch) when the dataloader is created, so
+# the sandbox pods start while the trainer models load and the rollout servers start, instead of after both.
+_EARLY_WARM_ENV = "VERL_EARLY_SANDBOX_WARM"
 
 
 class _DeepSWESandboxLookaheadMixin:
@@ -151,6 +156,51 @@ class _DeepSWESandboxLookaheadMixin:
     def _raw_next_train_batch(self: PPOTrainer, num_prompts: int | None = None) -> TensorDict:
         return super()._next_train_batch(num_prompts)  # type: ignore[misc]
 
+    def _early_sandbox_warm_allowed(self: PPOTrainer) -> bool:
+        """Whether to start warming at dataloader creation: opt-in, and only for runs that start from scratch.
+
+        A resumed run restores the dataloader position in ``_load_checkpoint``, after the dataloader is created, so
+        batches fetched before that would not be the ones the run trains on.
+        """
+        if os.getenv(_EARLY_WARM_ENV, "0").strip().lower() not in ("1", "true", "yes"):
+            return False
+        resume_mode = self.config.trainer.get("resume_mode", "auto")
+        if resume_mode == "disable":
+            return True
+        if resume_mode == "auto":
+            folder = self.config.trainer.default_local_dir
+            if not os.path.isabs(folder):
+                folder = os.path.join(os.getcwd(), folder)
+            return find_latest_ckpt_path(folder) is None
+        return False
+
+    def _early_warmup_prompts(self: PPOTrainer) -> int:
+        """Prompts the trainer fetches outside the lookahead before step 1 (the async warm-up batch); 0 here."""
+        return 0
+
+    def _init_dataloader(self: PPOTrainer) -> None:
+        super()._init_dataloader()  # type: ignore[misc]
+        if not self._early_sandbox_warm_allowed():
+            return
+        self._init_sandbox_lookahead()
+        lookahead = self._lookahead_batches
+        if lookahead is None:
+            return
+        # Batches are tagged with the step when they are handed out (``_next_train_batch``); _load_checkpoint resets
+        # global_steps to 0 later, so set it now only for the fetch below.
+        if not hasattr(self, "global_steps"):
+            self.global_steps = 0
+        # Same fetch order as without early warming: the first lookahead batch, then the warm-up batch.
+        lookahead.start_ahead()
+        warmup_prompts = self._early_warmup_prompts()
+        if warmup_prompts > 0:
+            train_batch_size = self.config.data.train_batch_size
+            lookahead.prefetch_extra(self._raw_next_train_batch(warmup_prompts), warmup_prompts / train_batch_size)
+        logger.warning(
+            "[SBX-TIMING] early sandbox warming started at dataloader init (first batch + %d warm-up prompts)",
+            warmup_prompts,
+        )
+
     def _next_train_batch(self: PPOTrainer, num_prompts: int | None = None) -> TensorDict:
         train_batch_size = self.config.data.train_batch_size
         if num_prompts is None:
@@ -159,11 +209,13 @@ class _DeepSWESandboxLookaheadMixin:
         if lookahead is not None and num_prompts == train_batch_size:
             batch = lookahead.next_batch()
         else:
-            batch = self._raw_next_train_batch(num_prompts)
-            if lookahead is not None:
-                # A batch of another size bypasses the lookahead, such as the async trainer's warm-up batches, which
-                # arrive as one batch several steps long. Warm it now; it is released like any other batch.
-                lookahead.warm_now(batch, num_prompts / train_batch_size)
+            batch = lookahead.take_prefetched(num_prompts) if lookahead is not None else None
+            if batch is None:
+                batch = self._raw_next_train_batch(num_prompts)
+                if lookahead is not None:
+                    # A batch of another size bypasses the lookahead, such as the async trainer's warm-up batches,
+                    # which arrive as one batch several steps long. Warm it now; it is released like any other batch.
+                    lookahead.warm_now(batch, num_prompts / train_batch_size)
         tu.assign_non_tensor_data(batch, "global_steps", self.global_steps)
         return batch
 
@@ -176,6 +228,16 @@ _CORE_HAS_ENV_REFILL_AFTER_SAMPLE = hasattr(PPOTrainerSeparateAsync, "_should_re
 
 class DeepSWESeparateAsyncPPOTrainer(_DeepSWESandboxLookaheadMixin, PPOTrainerSeparateAsync):
     """Separate-async PPO trainer with one-step-ahead GKE sandbox warming for DeepSWE."""
+
+    def _early_warmup_prompts(self) -> int:
+        # Mirrors PPOTrainer._add_async_warmup_batches for a run with no restored prompts (early warming only
+        # runs from scratch).
+        num_warmup = self.config.trainer.v1.separate_async.get("num_warmup_batches", 0) or 0
+        if self.config.skip.rollout_tq.enable or num_warmup <= 0:
+            return 0
+        train_batch_size = self.config.data.train_batch_size
+        gen_batch_size = self.config.data.get("gen_batch_size", None) or train_batch_size
+        return math.floor(num_warmup * train_batch_size / gen_batch_size) * gen_batch_size
 
     def _should_refill_after_sample(self) -> bool:
         num_warmup = self.config.trainer.v1.separate_async.get("num_warmup_batches", 0) or 0
