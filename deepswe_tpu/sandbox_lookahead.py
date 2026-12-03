@@ -28,6 +28,7 @@ import collections
 import json
 import logging
 import threading
+import time
 from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
@@ -36,6 +37,12 @@ from uni_agent.sandbox.base import SandboxConfig
 from uni_agent.tasks import TaskConfigResolver
 
 logger = logging.getLogger(__name__)
+
+
+def _timing(msg: str, *args: Any) -> None:
+    """Sandbox-timing line. WARNING so it reaches the Ray job log (INFO lines are dropped there)."""
+    logger.warning("[SBX-TIMING] %s", msg % args if args else msg)
+
 
 GKE_PROVIDER = "gke_agent_sandbox"
 
@@ -117,7 +124,15 @@ class WarmPools:
         with self._lock:
             pending = self._pending.get(batch_id)
         if pending is not None:
+            t0 = time.monotonic()
+            already_done = pending.done()
             pending.result()
+            _timing(
+                "controller waited %.2fs for warm pools of %s (already_done=%s)",
+                time.monotonic() - t0,
+                batch_id,
+                already_done,
+            )
 
     def finish(self, batch_id: str) -> None:
         """Mark ``batch_id`` as done; pools no other live batch needs are deleted in the background."""
@@ -149,21 +164,33 @@ class WarmPools:
             if (image, kwargs) not in wanted:
                 drop.setdefault(kwargs, []).append(image)
         for kwargs, images in drop.items():
+            t0 = time.monotonic()
             try:
                 self._unwarm(images, **json.loads(kwargs))
             except Exception:
                 logger.warning("Could not delete %d sandbox warm pools", len(images), exc_info=True)
+            _timing("unwarm %d pools took %.2fs", len(images), time.monotonic() - t0)
             for image in images:
                 del self._warmed[(image, kwargs)]
         for kwargs, images in grow.items():
+            t0 = time.monotonic()
             try:
                 ready = self._prewarm(images, wait=True, timeout=self._timeout, **json.loads(kwargs))
             except Exception:
                 logger.warning("Could not warm %d sandbox images; they will cold-start", len(images), exc_info=True)
+                _timing("prewarm %d pools FAILED after %.2fs", len(images), time.monotonic() - t0)
                 continue
             for image, replicas in images.items():
                 self._warmed[(image, kwargs)] = replicas
             late = [image for image, ok in (ready or {}).items() if not ok]
+            _timing(
+                "prewarm %d pools / %d replicas: all-ready wait %.2fs, not ready %d, live batches %s",
+                len(images),
+                sum(images.values()),
+                time.monotonic() - t0,
+                len(late),
+                sorted(self._live),
+            )
             if late:
                 logger.warning("%d of %d sandbox warm pools were not ready in time", len(late), len(images))
 
@@ -185,6 +212,8 @@ class LookaheadBatches:
         self._count = 0
         self._ahead: tuple[str, Any] | None = None
         self._handed_out: collections.deque[list[Any]] = collections.deque()  # [batch id, training steps left]
+        # Batches fetched outside the lookahead whose warming has started but that are not handed out yet.
+        self._prefetched: collections.deque[tuple[str, Any, float]] = collections.deque()
 
     def _fetch_ahead(self) -> None:
         self._count += 1
@@ -199,10 +228,38 @@ class LookaheadBatches:
             self._fetch_ahead()
         self._pools.wait(self._ahead[0])
 
+    def start_ahead(self) -> None:
+        """Fetch the first batch and start warming it without waiting; :meth:`prime` waits for it later."""
+        if self._ahead is None:
+            self._fetch_ahead()
+
+    def prefetch_extra(self, batch: Any, steps: float) -> None:
+        """Start warming a batch fetched outside the lookahead now, without waiting.
+
+        :meth:`take_prefetched` hands it out later, like :meth:`warm_now` would have, once its sandboxes are warm.
+        """
+        self._count += 1
+        batch_id = f"extra_{self._count}"
+        self._pools.start(batch_id, self._requests_of(batch))
+        self._prefetched.append((batch_id, batch, steps))
+
+    def take_prefetched(self, num_prompts: int) -> Any | None:
+        """Return the oldest prefetched batch if it has ``num_prompts`` prompts, after its warming; else ``None``."""
+        if not self._prefetched or len(self._prefetched[0][1]) != num_prompts:
+            return None
+        batch_id, batch, steps = self._prefetched.popleft()
+        t0 = time.monotonic()
+        self._pools.wait(batch_id)
+        _timing("take_prefetched %s (%.1f steps) blocked %.2fs", batch_id, steps, time.monotonic() - t0)
+        self._handed_out.append([batch_id, steps])
+        return batch
+
     def next_batch(self) -> Any:
         """Return the batch that was warmed ahead and start warming the one after it."""
+        t0 = time.monotonic()
         self.prime()
         batch_id, batch = self._ahead
+        _timing("next_batch handed out %s after %.2fs blocked", batch_id, time.monotonic() - t0)
         self._handed_out.append([batch_id, 1.0])
         self._fetch_ahead()
         return batch
@@ -214,8 +271,10 @@ class LookaheadBatches:
         """
         self._count += 1
         batch_id = f"extra_{self._count}"
+        t0 = time.monotonic()
         self._pools.start(batch_id, self._requests_of(batch))
         self._pools.wait(batch_id)
+        _timing("warm_now %s (%.1f steps) blocked %.2fs", batch_id, steps, time.monotonic() - t0)
         self._handed_out.append([batch_id, steps])
 
     def finish_oldest(self) -> None:
