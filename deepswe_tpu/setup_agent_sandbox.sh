@@ -12,7 +12,6 @@
 #   AGENT_SANDBOX_VERSION  agent-sandbox release to install if the controller is missing            [v1.0.4]
 #   TUNE_CONTROLLER=1      also scale the controller for ~1,000 concurrent sandboxes (2 replicas, 8-24 CPU,
 #                          16-32 GiB, more workers, unthrottled API client): the settings of our TPU v7x clusters
-#   SKIP_CONTROLLER=1      only apply and check RBAC (the controller is managed by someone else)
 #   DRY_RUN=1              validate against the API server without changing anything (--dry-run=server)
 #
 # Version: the image installs the agent-sandbox Python clients pinned in uni-agent's docs/source/concepts/sandbox.md
@@ -27,7 +26,6 @@ RAY_NAMESPACE="${RAY_NAMESPACE:-${SANDBOX_NAMESPACE}}"
 RAY_SERVICE_ACCOUNTS="${RAY_SERVICE_ACCOUNTS:-default}"
 AGENT_SANDBOX_VERSION="${AGENT_SANDBOX_VERSION:-v1.0.4}"
 TUNE_CONTROLLER="${TUNE_CONTROLLER:-0}"
-SKIP_CONTROLLER="${SKIP_CONTROLLER:-0}"
 DRY_RUN="${DRY_RUN:-0}"
 
 CONTROLLER_NS="agent-sandbox-system"
@@ -66,9 +64,7 @@ controller_has_extensions() {
 }
 
 # ---- 1. Controller + CRDs -------------------------------------------------------------------------------------------
-if [[ "${SKIP_CONTROLLER}" == "1" ]]; then
-  log "SKIP_CONTROLLER=1: not installing the controller"
-elif crds_serve_v1beta1 && controller_has_extensions; then
+if crds_serve_v1beta1 && controller_has_extensions; then
   image="$(kubectl -n "${CONTROLLER_NS}" get deploy "${CONTROLLER_DEPLOY}" \
     -o jsonpath='{.spec.template.spec.containers[0].image}')"
   log "agent-sandbox controller already installed (${image}), CRDs serve v1beta1, --extensions on"
@@ -87,7 +83,7 @@ else
   fi
 fi
 
-if [[ "${TUNE_CONTROLLER}" == "1" && "${SKIP_CONTROLLER}" != "1" ]]; then
+if [[ "${TUNE_CONTROLLER}" == "1" ]]; then
   # One DeepSWE run keeps ~1,000 working + ~600 warm sandboxes; the release defaults (1 replica, no resource requests,
   # throttled API client) fall behind at that scale. These are the settings of our TPU v7x clusters (v1.0.4).
   log "tuning ${CONTROLLER_NS}/${CONTROLLER_DEPLOY} for large sandbox fleets${APPLY_ARGS[*]:+ (${APPLY_ARGS[*]})}"
@@ -108,7 +104,7 @@ if [[ "${TUNE_CONTROLLER}" == "1" && "${SKIP_CONTROLLER}" != "1" ]]; then
   fi
 fi
 
-if [[ "${DRY_RUN}" != "1" && "${SKIP_CONTROLLER}" != "1" ]]; then
+if [[ "${DRY_RUN}" != "1" ]]; then
   crds_serve_v1beta1 || die "the agent-sandbox CRDs do not serve v1beta1; install agent-sandbox v0.5.0 or newer (we use v1.0.4)"
   controller_has_extensions || die "${CONTROLLER_NS}/${CONTROLLER_DEPLOY} runs without --extensions; apply sandbox-with-extensions.yaml"
 fi
