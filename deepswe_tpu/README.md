@@ -159,73 +159,14 @@ By default, `GKEAgentSandbox` configures every `SandboxTemplate` with `networkPo
 ### How it should look
 - **CRDs & Controller**: `sandboxes.agents.x-k8s.io`, `sandboxtemplates.extensions.agents.x-k8s.io`, `sandboxwarmpools.extensions.agents.x-k8s.io`, and `sandboxclaims.extensions.agents.x-k8s.io` installed and serving `v1beta1` (agent-sandbox `v0.5.0`+, e.g. `v1.0.4`), with `agent-sandbox-controller` running in `agent-sandbox-system` with `--extensions`.
 - **Controller sizing**: sized for about 1,000 active and 600 warm sandboxes, e.g. 2 replicas with 8-24 CPU, 16-32 GiB, and raised worker counts (`TUNE_CONTROLLER=1` below).
-- **RBAC (`Role` + `RoleBinding`)**: In the namespace where the sandboxes run (`SANDBOX_NAMESPACE`, e.g., `default`), the ServiceAccount used by your Ray pods (`${RAY_SERVICE_ACCOUNT:-default}`) must have `get`, `list`, `watch`, `create`, `update`, `patch`, `delete` on `pods`, `services`, `sandboxes`, `sandboxtemplates`, `sandboxwarmpools`, and `sandboxclaims`, plus `get` and `create` on `pods/exec` and `pods/log`.
+- **RBAC (`Role` + `RoleBinding`)**: In the namespace where the sandboxes run (`SANDBOX_NAMESPACE`, e.g., `default`), the ServiceAccount used by your Ray pods (`${RAY_SERVICE_ACCOUNT:-default}`) must have `get`, `list`, `watch`, `create`, `update`, `patch`, `delete` on `pods`, `services`, `sandboxes`, `sandboxtemplates`, `sandboxwarmpools`, and `sandboxclaims` (plus `deletecollection` on `pods` and `services` for the cleanup reaper in section 8), and `get`, `create` on `pods/exec` and `pods/log`.
 
 ### Suggested commands
-[`setup_agent_sandbox.sh`](./setup_agent_sandbox.sh) does both steps below and checks the result: it installs the controller if it is missing (or lacks `v1beta1` / `--extensions`), applies the `Role` and `RoleBinding`, and runs `kubectl auth can-i` for the Ray ServiceAccount(s). Set `RAY_NAMESPACE` when the Ray pods run in another namespace, `TUNE_CONTROLLER=1` to size the controller for a full run, and `DRY_RUN=1` to validate without changes:
+[`setup_agent_sandbox.sh`](./setup_agent_sandbox.sh) sets up both the controller and RBAC and checks the result: it installs the controller (`sandbox-with-extensions.yaml`) if it is missing or lacks `v1beta1` / `--extensions`, applies the `Role` and `RoleBinding` in `SANDBOX_NAMESPACE`, and runs `kubectl auth can-i` for the Ray ServiceAccount(s). Set `RAY_NAMESPACE` when the Ray pods run in another namespace, `TUNE_CONTROLLER=1` to size the controller for a full run, `SKIP_CONTROLLER=1` if the controller is managed separately, and `DRY_RUN=1` to validate without changes:
 ```bash
 SANDBOX_NAMESPACE="${NAMESPACE}" RAY_NAMESPACE="${NAMESPACE}" RAY_SERVICE_ACCOUNTS="${RAY_SERVICE_ACCOUNT:-default}" \
   bash deepswe_tpu/setup_agent_sandbox.sh
 ```
-
-To do it by hand, check the CRDs and the controller, and install `sandbox-with-extensions.yaml` (core + extensions in one file) if they are missing or too old:
-```bash
-kubectl get crd sandboxes.agents.x-k8s.io \
-  sandboxtemplates.extensions.agents.x-k8s.io \
-  sandboxwarmpools.extensions.agents.x-k8s.io \
-  sandboxclaims.extensions.agents.x-k8s.io \
-  -o custom-columns=NAME:.metadata.name,SERVED:'.spec.versions[?(@.served==true)].name'   # expect v1beta1
-kubectl -n agent-sandbox-system get deploy agent-sandbox-controller \
-  -o jsonpath='{.spec.template.spec.containers[0].image} {.spec.template.spec.containers[0].args}{"\n"}'   # expect --extensions
-
-export AGENT_SANDBOX_VERSION="v1.0.4"   # any release serving v1beta1 (v0.5.0+)
-kubectl apply -f "https://github.com/kubernetes-sigs/agent-sandbox/releases/download/${AGENT_SANDBOX_VERSION}/sandbox-with-extensions.yaml"
-kubectl -n agent-sandbox-system rollout status deploy/agent-sandbox-controller
-```
-
-Apply the RBAC permissions in your target namespace:
-```bash
-export RAY_SERVICE_ACCOUNT="${RAY_SERVICE_ACCOUNT:-default}"
-
-cat <<EOF | kubectl apply -f -
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata:
-  name: agent-sandbox-manager
-  namespace: ${NAMESPACE}
-rules:
-  - apiGroups: [""]
-    resources: ["pods", "services"]
-    # deletecollection: the cleanup reaper (section 8) deletes a run's pods as a collection before falling back to
-    # one-by-one deletes.
-    verbs: ["get", "list", "watch", "create", "update", "patch", "delete", "deletecollection"]
-  - apiGroups: [""]
-    resources: ["pods/exec", "pods/log"]
-    verbs: ["get", "create"]
-  - apiGroups: ["agents.x-k8s.io"]
-    resources: ["sandboxes"]
-    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
-  - apiGroups: ["extensions.agents.x-k8s.io"]
-    resources: ["sandboxclaims", "sandboxtemplates", "sandboxwarmpools"]
-    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  name: agent-sandbox-manager-binding
-  namespace: ${NAMESPACE}
-subjects:
-  - kind: ServiceAccount
-    name: ${RAY_SERVICE_ACCOUNT}
-    namespace: ${NAMESPACE}
-roleRef:
-  kind: Role
-  name: agent-sandbox-manager
-  apiGroup: rbac.authorization.k8s.io
-EOF
-```
-
-If the sandboxes run in a different namespace from the Ray pods (`SANDBOX_NAMESPACE`), create the `Role` and `RoleBinding` in the sandbox namespace and keep the Ray namespace in `subjects[].namespace`.
 
 Build the training image from `verl/examples/tpu/grpo/Dockerfile` and add the sandbox client packages on top: `uni-agent`'s runtime dependencies plus the two `kubernetes-sigs/agent-sandbox` client packages (`agent-sandbox-rl` is not on PyPI yet). Use the pinned `git+https` install commands in the GKE Agent Sandbox section of `uni-agent/docs/source/concepts/sandbox.md`, which is the single place that pin is kept. Install `uni-agent` itself from your checkout (`pip install -e 'path/to/uni-agent[gke]'`) or put the checkout on `PYTHONPATH` as the launch command in section 8 does; do not `pip install uni-agent` by name, which resolves to whatever package of that name is on PyPI rather than your checkout.
 
