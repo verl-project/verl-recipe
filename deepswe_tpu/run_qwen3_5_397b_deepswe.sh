@@ -2,7 +2,7 @@
 # DeepSWE | Qwen3.5-397B-A17B | R2E-Gym + ReAct (uni-agent) | TorchTitan trainer + FP8 vLLM rollout | TPU v7x
 #
 # Defaults are the best configuration validated end to end on TPU v7x (640 chips: a 128-chip trainer + 128 x 2x2x1
-# rollout replicas; 39 RL steps, mean step time 319.6 s for steps 2-39, update_actor ~133 s):
+# rollout replicas; 60 RL steps, mean step time 200.4 s, 80.0% peak val70 pass@1):
 #   - Trainer: graph_trainer, TP=1, CP=2 Ulysses, DP_shard=128, EP=8 Ring-of-Experts with chunked no-drop overflow
 #     (capacity factor 3.0, 2 token chunks) plus window routing / fused W13 gather, per-rank FFD packing into
 #     65536-token rows balanced across ranks by verl's trainer.balance_batch, Gated DeltaNet CP all_to_all, bf16 params
@@ -10,8 +10,9 @@
 #     train step precompiled during warmup.
 #   - Rollout: 128 x 2x2x1 replicas (TP8/EP8) with on-load FP8 MoE quantization and dummy weight load, async scheduling,
 #     32768 batched tokens per vLLM step, mamba_cache_mode=align, DVFS p-state 7.
-#   - 64k context (8k prompt + 56k response), GRPO-LOO, bypass mode, constant LR 2e-6, wait off-policy (2 warmup
-#     batches), lookahead sandbox warming, agent sessions dispatched as Ray tasks.
+#   - 64k context (8k prompt + 56k response), GRPO-LOO, bypass mode, constant LR 2e-6, wait off-policy (4 warmup
+#     batches, max_off_policy_threshold=5, staggered initial dispatch), lookahead sandbox warming, agent sessions
+#     dispatched as Ray tasks (CONCURRENCY=4096, GATEWAY_COUNT=64).
 # A run only needs the data, sandbox and logging variables (see README.md, "Qwen3.5-397B").
 #
 # Required companion changes (see README.md for the exact versions):
@@ -173,9 +174,12 @@ export VLLM_ASYNC_SCHEDULING="${VLLM_ASYNC_SCHEDULING:-True}"
 # Mamba (Gated DeltaNet) state cache aligned to the KV block size: ~5% faster rollout with prefix caching.
 export VLLM_MAMBA_CACHE_MODE="${VLLM_MAMBA_CACHE_MODE:-align}"
 export VLLM_DISABLE_LOG_STATS="${VLLM_DISABLE_LOG_STATS:-False}"
-export NUM_WARMUP_BATCHES="${NUM_WARMUP_BATCHES:-2}"
+export NUM_WARMUP_BATCHES="${NUM_WARMUP_BATCHES:-4}"
 export MAX_OFF_POLICY_STRATEGY="${MAX_OFF_POLICY_STRATEGY:-wait}"
-export MAX_OFF_POLICY_THRESHOLD="${MAX_OFF_POLICY_THRESHOLD:-3}"
+export MAX_OFF_POLICY_THRESHOLD="${MAX_OFF_POLICY_THRESHOLD:-5}"
+# Optional staggered initial dispatch across warmup batches (harmless no-op if unsupported by the verl build).
+export VERL_INITIAL_DISPATCH_FIRST_STAGGER_S="${VERL_INITIAL_DISPATCH_FIRST_STAGGER_S:-175}"
+export VERL_INITIAL_DISPATCH_STAGGER_S="${VERL_INITIAL_DISPATCH_STAGGER_S:-75}"
 export VERL_REFILL_AFTER_SAMPLE="${VERL_REFILL_AFTER_SAMPLE:-1}"
 export VERL_SANDBOX_LOOKAHEAD="${VERL_SANDBOX_LOOKAHEAD:-1}"
 export TPU_MOE_SKIP_PADDED_TOKENS="${TPU_MOE_SKIP_PADDED_TOKENS:-1}"
@@ -198,10 +202,10 @@ export BYPASS_LOSS_TYPE="${BYPASS_LOSS_TYPE:-reinforce}"
 # (for example 131072, twice the training micro-batch). Empty uses STATIC_MICRO_BATCH_LEN.
 export STATIC_LOG_PROB_MICRO_BATCH_LEN="${STATIC_LOG_PROB_MICRO_BATCH_LEN:-}"
 
-# Agent & sandbox concurrency (1024 concurrent R2E-Gym trajectories = 64 x 16)
+# Agent & sandbox concurrency (4096 concurrent R2E-Gym trajectories = 4 x 64 x 16 across warmup batches)
 export TASK_CONFIG="${TASK_CONFIG:-${SCRIPT_DIR}/task_config.yaml}"
-export GATEWAY_COUNT="${GATEWAY_COUNT:-32}"
-export CONCURRENCY="${CONCURRENCY:-1024}"
+export GATEWAY_COUNT="${GATEWAY_COUNT:-64}"
+export CONCURRENCY="${CONCURRENCY:-4096}"
 # ray_task runs every agent session as a Ray task spread over the cluster's CPUs (see README for host memory notes).
 export DISPATCH_MODE="${DISPATCH_MODE:-ray_task}"
 export AGENT_SESSION_TIMEOUT_SECONDS="${AGENT_SESSION_TIMEOUT_SECONDS:-3600}"
@@ -256,5 +260,7 @@ exec bash "${SCRIPT_DIR}/run_qwen3_5_35b_deepswe.sh" \
   "++ray_kwargs.ray_init.runtime_env.env_vars.TPU_MOE_REQUANT_CHUNK_BYTES='${TPU_MOE_REQUANT_CHUNK_BYTES}'" \
   "++ray_kwargs.ray_init.runtime_env.env_vars.VERL_TPU_EP_OVERFLOW_MODE='${VERL_TPU_EP_OVERFLOW_MODE}'" \
   "++ray_kwargs.ray_init.runtime_env.env_vars.VERL_TPU_EP_CHUNK_DW_FP32='${VERL_TPU_EP_CHUNK_DW_FP32}'" \
+  "++ray_kwargs.ray_init.runtime_env.env_vars.VERL_INITIAL_DISPATCH_FIRST_STAGGER_S='${VERL_INITIAL_DISPATCH_FIRST_STAGGER_S}'" \
+  "++ray_kwargs.ray_init.runtime_env.env_vars.VERL_INITIAL_DISPATCH_STAGGER_S='${VERL_INITIAL_DISPATCH_STAGGER_S}'" \
   "${EXTRA_397B_OVERRIDES[@]}" \
   "$@"
