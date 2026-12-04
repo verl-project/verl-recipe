@@ -12,8 +12,8 @@
 #   * etcd and nats-server on PATH
 #
 # Usage (1 node x 8 GPUs, two TP4 rollout shards):
-#   MODEL_PATH=/models/Qwen3-30B-A3B-Instruct TRAIN_FILE=train.parquet TEST_FILE=test.parquet \
-#     bash recipe/dynamo/run_sglang_sidecar_rl.sh
+#   export MODEL_PATH=/models/Qwen3-30B-A3B-Instruct TRAIN_FILE=train.parquet TEST_FILE=test.parquet
+#   bash recipe/dynamo/run_sglang_sidecar_rl.sh
 #   DP_ATTN=4    bash recipe/dynamo/run_sglang_sidecar_rl.sh   # DP-attention 4 / EP4 in each shard
 #   PD_PREFILL=1 bash recipe/dynamo/run_sglang_sidecar_rl.sh   # shard 0 prefill, shard 1 decode
 #   R3=1         bash recipe/dynamo/run_sglang_sidecar_rl.sh   # Megatron + rollout routing replay

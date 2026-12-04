@@ -3476,7 +3476,7 @@ class DynamoHttpServer:
             try:
                 output = await asyncio.wait_for(
                     self.generate(
-                        prompt_ids=self._fallback_token_ids(),
+                        prompt_ids=[0],
                         sampling_params={"max_tokens": 1, "logprobs": True, "temperature": 0.0},
                         request_id=probe_id,
                         thunderagent_session_id=probe_id,

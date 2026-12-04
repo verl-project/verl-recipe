@@ -1,0 +1,2 @@
+# Upstream merge of Uni-Agent PR #270 (Gateway AgentContext). Install verl separately.
+uni-agent @ https://codeload.github.com/verl-project/uni-agent/tar.gz/7ea3874f811b3bbf91041239277c9e6346e58ea0
