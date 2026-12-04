@@ -10,12 +10,15 @@
 #     train step precompiled during warmup.
 #   - Rollout: 128 x 2x2x1 replicas (TP8/EP8) with on-load FP8 MoE quantization and dummy weight load, async scheduling,
 #     32768 batched tokens per vLLM step, mamba_cache_mode=align, DVFS p-state 7.
-#   - 64k context (8k prompt + 56k response), GRPO-LOO, bypass mode, constant LR 2e-6, wait off-policy (4 warmup
-#     batches, max_off_policy_threshold=5, staggered initial dispatch), lookahead sandbox warming, agent sessions
-#     dispatched as Ray tasks (CONCURRENCY=4096, GATEWAY_COUNT=64).
+#   - 64k context (8k prompt + 56k response), GRPO-LOO, bypass mode, constant LR 2e-6, wait off-policy
+#     (watermark_batches=4, max_outstanding_batches=5, max_off_policy_threshold=5; optional staggered initial dispatch),
+#     lookahead sandbox warming, agent sessions dispatched as Ray tasks (CONCURRENCY=4096, GATEWAY_COUNT=64).
 # A run only needs the data, sandbox and logging variables (see README.md, "Qwen3.5-397B").
 #
 # Required companion changes (see README.md for the exact versions):
+#   - verl main >= 6cfea910 (#8203, StreamingDataloaderAsync with watermark_batches / max_outstanding_batches);
+#     verl#9039 (draft, staggered initial dispatch) is optional (cuts step 1 only, not required for 200 s steady-state).
+#   - uni-agent with verl-project/uni-agent#375 (Ray SPREAD scheduling for ray_task runners at 4096 concurrency).
 #   - verl-hardware-plugin main >= 35d486347 (precompile_train_step #193, vLLM async scheduling fix #197) plus #200
 #     (forwards the VERL_TPU_EP_* knobs below).
 #   - torchtitan with #232/#244/#250 (64K kernels, stacked Tokamax splash tiles), #253/#251 (no-drop chunked EP
@@ -174,10 +177,14 @@ export VLLM_ASYNC_SCHEDULING="${VLLM_ASYNC_SCHEDULING:-True}"
 # Mamba (Gated DeltaNet) state cache aligned to the KV block size: ~5% faster rollout with prefix caching.
 export VLLM_MAMBA_CACHE_MODE="${VLLM_MAMBA_CACHE_MODE:-align}"
 export VLLM_DISABLE_LOG_STATS="${VLLM_DISABLE_LOG_STATS:-False}"
-export NUM_WARMUP_BATCHES="${NUM_WARMUP_BATCHES:-4}"
+# V1 separate_async in-flight session target and outstanding-group cap (verl#8203 StreamingDataloaderAsync).
+# NUM_WARMUP_BATCHES is kept as a fallback alias for pre-#8203 verl checkouts.
+export WATERMARK_BATCHES="${WATERMARK_BATCHES:-${NUM_WARMUP_BATCHES:-4}}"
+export MAX_OUTSTANDING_BATCHES="${MAX_OUTSTANDING_BATCHES:-5}"
+export NUM_WARMUP_BATCHES="${NUM_WARMUP_BATCHES:-${WATERMARK_BATCHES}}"
 export MAX_OFF_POLICY_STRATEGY="${MAX_OFF_POLICY_STRATEGY:-wait}"
 export MAX_OFF_POLICY_THRESHOLD="${MAX_OFF_POLICY_THRESHOLD:-5}"
-# Optional staggered initial dispatch across warmup batches (harmless no-op if unsupported by the verl build).
+# Optional staggered initial dispatch (verl#9039, draft; cuts step-1 latency only, harmless no-op on stock verl main).
 export VERL_INITIAL_DISPATCH_FIRST_STAGGER_S="${VERL_INITIAL_DISPATCH_FIRST_STAGGER_S:-175}"
 export VERL_INITIAL_DISPATCH_STAGGER_S="${VERL_INITIAL_DISPATCH_STAGGER_S:-75}"
 export VERL_REFILL_AFTER_SAMPLE="${VERL_REFILL_AFTER_SAMPLE:-1}"
@@ -226,6 +233,7 @@ EXTRA_397B_OVERRIDES=(
   "trainer.logger=${TRAINER_LOGGER}"
   "trainer.rollout_data_dir=${ROLLOUT_DATA_DIR}"
   "trainer.balance_batch=True"
+  "++trainer.v1.separate_async.max_outstanding_batches=${MAX_OUTSTANDING_BATCHES}"
   "actor_rollout_ref.rollout.disable_log_stats=${VLLM_DISABLE_LOG_STATS}"
   "++actor_rollout_ref.rollout.custom.agent_framework.agent_runners.task.session_timeout_seconds=${AGENT_SESSION_TIMEOUT_SECONDS}"
 )
