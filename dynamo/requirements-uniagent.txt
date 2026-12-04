@@ -1,3 +1,2 @@
-# Uni-Agent PR #270: agent context propagation, including Python 3.10 and C1 fixes.
-# Immutable source archive; install verl separately.
-uni-agent @ https://codeload.github.com/sophiayyya/uni-agent/tar.gz/4f3cd3451295ad38269e466d037714d1ebead9f7
+# Upstream merge of Uni-Agent PR #270 (Gateway AgentContext). Install verl separately.
+uni-agent @ https://codeload.github.com/verl-project/uni-agent/tar.gz/7ea3874f811b3bbf91041239277c9e6346e58ea0

@@ -1422,6 +1422,56 @@ def test_parent_session_header_is_sent_only_on_subagent_turns() -> None:
 
 
 @pytest.mark.asyncio
+async def test_sidecar_native_generate_sends_distinct_sibling_programs():
+    from aiohttp import ClientSession, web
+    from aiohttp.test_utils import TestServer
+
+    server = _make_native_server()
+    server.config.engine_kwargs["dynamo"].update(
+        engine="sglang",
+        sglang={"launch_mode": "sidecar"},
+        generate_api="generate",
+        router_session_affinity_ttl_secs=600,
+    )
+    server.config.prompt_length = server.config.response_length = 8
+    server.global_steps = 0
+    requests = {}
+
+    async def generate(request):
+        payload = await request.json()
+        requests[request.headers["X-Dynamo-Session-ID"]] = (request.headers, payload)
+        return web.json_response({"output_ids": [7], "meta_info": {"finish_reason": {"type": "stop"}}})
+
+    app = web.Application()
+    app.router.add_post("/generate", generate)
+    async with TestServer(app) as frontend, ClientSession() as session:
+        server._http_session = session
+        server._server_address, server._server_port = frontend.host, frontend.port
+        children = ("traj/agent/a", "traj/agent/b")
+        outputs = await asyncio.gather(
+            *(
+                server.generate(
+                    [1],
+                    {},
+                    f"turn-{i}",
+                    session_id="traj",
+                    thunderagent_session_id=child,
+                    thunderagent_parent_session_id="traj/main",
+                )
+                for i, child in enumerate(children)
+            )
+        )
+
+    assert [out.token_ids for out in outputs] == [[7], [7]]
+    assert set(requests) == set(children)
+    assert len({payload["rid"] for _, payload in requests.values()}) == len(children)
+    for child, (headers, payload) in requests.items():
+        assert headers.getall("X-Dynamo-Session-ID") == [child]
+        assert headers["X-Dynamo-Parent-Session-ID"] == "traj/main"
+        assert headers["X-Request-Id"] == payload["rid"]
+
+
+@pytest.mark.asyncio
 async def test_server_rejects_a_program_that_is_its_own_parent() -> None:
     server = _make_http_server()
     with pytest.raises(ValueError, match="must differ"):
