@@ -157,65 +157,16 @@ done
 By default, `GKEAgentSandbox` configures every `SandboxTemplate` with `networkPolicyManagement: Managed` and an empty `networkPolicy` (`{ingress: [], egress: []}`), blocking all ingress and egress traffic (including public internet, internal cluster services, and cloud metadata endpoints) while keeping pod loopback (`localhost`) and Kubernetes API `pods/exec` working. To use a different policy, or `Unmanaged` mode on a cluster whose namespace NetworkPolicy already isolates the sandboxes, set `sandbox.sandbox_kwargs` in [`task_config.yaml`](./task_config.yaml).
 
 ### How it should look
-- **CRDs & Controller**: `sandboxes.agents.x-k8s.io`, `sandboxtemplates.extensions.agents.x-k8s.io`, `sandboxwarmpools.extensions.agents.x-k8s.io`, and `sandboxclaims.extensions.agents.x-k8s.io` installed in the cluster, with `agent-sandbox-controller` running in `agent-sandbox-system`.
-- **RBAC (`Role` + `RoleBinding`)**: In the namespace where your Ray pods run (e.g., `default`), the ServiceAccount used by your Ray pods (`${RAY_SERVICE_ACCOUNT:-default}`) must have `get`, `list`, `watch`, `create`, `update`, `patch`, `delete` on `pods`, `services`, `sandboxes`, `sandboxtemplates`, `sandboxwarmpools`, and `sandboxclaims`, plus `get` and `create` on `pods/exec` and `pods/log`.
+- **CRDs & Controller**: `sandboxes.agents.x-k8s.io`, `sandboxtemplates.extensions.agents.x-k8s.io`, `sandboxwarmpools.extensions.agents.x-k8s.io`, and `sandboxclaims.extensions.agents.x-k8s.io` installed and serving `v1beta1` (agent-sandbox `v0.5.0`+, e.g. `v1.0.4`), with `agent-sandbox-controller` running in `agent-sandbox-system` with `--extensions`.
+- **Controller sizing**: sized for about 1,000 active and 600 warm sandboxes, e.g. 2 replicas with 8-24 CPU, 16-32 GiB, and raised worker counts (`TUNE_CONTROLLER=1` below).
+- **RBAC (`Role` + `RoleBinding`)**: In the namespace where the sandboxes run (`SANDBOX_NAMESPACE`, e.g., `default`), the ServiceAccount used by your Ray pods (`${RAY_SERVICE_ACCOUNT:-default}`) must have `get`, `list`, `watch`, `create`, `update`, `patch`, `delete` on `pods`, `services`, `sandboxes`, `sandboxtemplates`, `sandboxwarmpools`, and `sandboxclaims` (plus `deletecollection` on `pods` and `services` for the cleanup reaper in section 8), and `get`, `create` on `pods/exec` and `pods/log`.
 
 ### Suggested commands
-Check if the CRDs already exist, and install them if missing:
+[`setup_agent_sandbox.sh`](./setup_agent_sandbox.sh) sets up both the controller and RBAC and checks the result: it installs the controller (`sandbox-with-extensions.yaml`) if it is missing or lacks `v1beta1` / `--extensions`, applies the `Role` and `RoleBinding` in `SANDBOX_NAMESPACE`, and runs `kubectl auth can-i` for the Ray ServiceAccount(s). Running it requires cluster-level `kubectl` permissions to read/create CRDs, `ClusterRole`s, and the `agent-sandbox-system` Deployment, plus permission to create the `Role` (including `deletecollection` on `pods`/`services`) and `RoleBinding` in `SANDBOX_NAMESPACE` (e.g., `cluster-admin`). Set `RAY_NAMESPACE` when the Ray pods run in another namespace, `TUNE_CONTROLLER=1` to size the controller for a full run, and `DRY_RUN=1` to validate without changes:
 ```bash
-kubectl get crd sandboxes.agents.x-k8s.io \
-  sandboxtemplates.extensions.agents.x-k8s.io \
-  sandboxwarmpools.extensions.agents.x-k8s.io \
-  sandboxclaims.extensions.agents.x-k8s.io || {
-  export AGENT_SANDBOX_VERSION="v0.2.1"
-  kubectl apply -f "https://github.com/kubernetes-sigs/agent-sandbox/releases/download/${AGENT_SANDBOX_VERSION}/manifest.yaml"
-  kubectl apply -f "https://github.com/kubernetes-sigs/agent-sandbox/releases/download/${AGENT_SANDBOX_VERSION}/extensions.yaml"
-}
+SANDBOX_NAMESPACE="${NAMESPACE}" RAY_NAMESPACE="${NAMESPACE}" RAY_SERVICE_ACCOUNTS="${RAY_SERVICE_ACCOUNT:-default}" \
+  bash deepswe_tpu/setup_agent_sandbox.sh
 ```
-
-Apply the RBAC permissions in your target namespace:
-```bash
-export RAY_SERVICE_ACCOUNT="${RAY_SERVICE_ACCOUNT:-default}"
-
-cat <<EOF | kubectl apply -f -
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata:
-  name: agent-sandbox-manager
-  namespace: ${NAMESPACE}
-rules:
-  - apiGroups: [""]
-    resources: ["pods", "services"]
-    # deletecollection: the cleanup reaper (section 8) deletes a run's pods as a collection before falling back to
-    # one-by-one deletes.
-    verbs: ["get", "list", "watch", "create", "update", "patch", "delete", "deletecollection"]
-  - apiGroups: [""]
-    resources: ["pods/exec", "pods/log"]
-    verbs: ["get", "create"]
-  - apiGroups: ["agents.x-k8s.io"]
-    resources: ["sandboxes"]
-    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
-  - apiGroups: ["extensions.agents.x-k8s.io"]
-    resources: ["sandboxclaims", "sandboxtemplates", "sandboxwarmpools"]
-    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  name: agent-sandbox-manager-binding
-  namespace: ${NAMESPACE}
-subjects:
-  - kind: ServiceAccount
-    name: ${RAY_SERVICE_ACCOUNT}
-    namespace: ${NAMESPACE}
-roleRef:
-  kind: Role
-  name: agent-sandbox-manager
-  apiGroup: rbac.authorization.k8s.io
-EOF
-```
-
-If the sandboxes run in a different namespace from the Ray pods (`SANDBOX_NAMESPACE`), create the `Role` and `RoleBinding` in the sandbox namespace and keep the Ray namespace in `subjects[].namespace`.
 
 Build the training image from `verl/examples/tpu/grpo/Dockerfile` and add the sandbox client packages on top: `uni-agent`'s runtime dependencies plus the two `kubernetes-sigs/agent-sandbox` client packages (`agent-sandbox-rl` is not on PyPI yet). Use the pinned `git+https` install commands in the GKE Agent Sandbox section of `uni-agent/docs/source/concepts/sandbox.md`, which is the single place that pin is kept. Install `uni-agent` itself from your checkout (`pip install -e 'path/to/uni-agent[gke]'`) or put the checkout on `PYTHONPATH` as the launch command in section 8 does; do not `pip install uni-agent` by name, which resolves to whatever package of that name is on PyPI rather than your checkout.
 
