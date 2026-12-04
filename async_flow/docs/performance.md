@@ -1,83 +1,82 @@
 # AsyncFlow 性能与精度数据
 
-> 实验详细配置与精度数据见此文。
+## 1. 吞吐实验配置
 
-## 1. 实验配置
+Qwen2.5-Math-7B 和 Qwen3-30B-A3B-Base 均使用 DAPO-Math-17k 进行 GRPO 训练，Rollout 使用 vLLM Ascend。每个 prompt 采样 16 次，prompt 和 response 的长度上限分别为 2k 和 16k token。两组实验均启用 `use_remove_padding`、`use_dynamic_bsz` 和 `free_cache_engine`，并设置 `enforce_eager=false`。
 
-**基础配置**：`Qwen2.5-Math-7B + DAPO-17k`
+| AsyncFlow 配置 | Qwen2.5-Math-7B | Qwen3-30B-A3B-Base |
+| --- | ---: | ---: |
+| NPU 数（按 die 计） | 64 | 128 |
+| 训练后端 | FSDP | FSDP2 |
+| `train_batch_size` | 128 | 512 |
+| `ppo_mini_batch_size` | 32 | 64 |
+| 平均 response 长度（token） | 约 1000 | 约 900 |
+| Rollout 张量并行度（TP） | 2 | 4 |
+| `gpu_memory_utilization` | 0.85 | 0.80 |
+| `num_workers` | 256 | 256 |
+| `staleness` | 5 | 2 |
 
-| 配置项 | 值 |
-| --- | --- |
-| `train_batch_size` | 128 |
-| `ppo_mini_batch_size` | 32 |
-| `n_samples` | 16 |
-| `max_prompts` | 2k |
-| `max_responses` | 16k |
-| `average_responses` | 1k |
-| `TP` | 2 |
-| `use_remove_padding` | TRUE |
-| `use_dynamic_bsz` | TRUE |
-| `enforce_eager` | FALSE |
-| `free_cache_engine` | TRUE |
+两组 AsyncFlow 实验的 `ref_experience_count`、`fwd_experience_count` 和 `reward_experience_count` 分别为 8、8 和 16。同步训练关闭 `partial_rollout`，Fully Async 和 AsyncFlow 均开启。7B 的 AsyncFlow 使用 `only_forward=true`。
 
-**差异配置**
+### 数据窗口与权重同步周期
 
-| 配置项 | Verl On-Policy | Async Flow | Fully Async |
-| --- | --- | --- | --- |
-| `num_workers` | 8 | 256 | 8 |
-| `ref_experience_count` | / | 8 | / |
-| `fwd_experience_count` | / | 8 | / |
-| `reward_experience_count` | / | 16 | / |
-| `staleness` | 0 | 5 | 0.5（`param_sync_step=4`） |
-| `partial_rollout` | False | TRUE | TRUE |
-| `only_forward` | / | TRUE | / |
+AsyncFlow 的 `staleness` 同时限制在途 prompt 数和 Rollout 可落后 Trainer 的权重版本数。Fully Async 通过 `staleness_threshold` 调节在途数据量，权重同步周期还取决于 `require_batches` 和参数同步间隔。下表列出吞吐对照中两种方案实际使用的配置。
 
-## 2. Staleness 语义说明
+| 模型 | 方案 | `train_batch_size` | PPO mini-batch | 在途 prompt 窗口 | 每次权重同步间的 mini-batch 数 |
+| --- | --- | ---: | ---: | --- | ---: |
+| 7B | Fully Async | 512 | 32 | 512 × (1 + 0.5) = 768 | 4 |
+| 7B | AsyncFlow | 128 | 32 | 128 × (1 + 5) = 768 | 4 |
+| 30B | Fully Async | 512 | 64 | 512 × (1 + 2) = 1536 | 8 |
+| 30B | AsyncFlow | 512 | 64 | 512 × (1 + 2) = 1536 | 8 |
 
-在 AsyncFlow 中，`staleness` 同时定义了 **数据超发量** 和 **rollout 版本与 trainer 版本的最大允许差**，参数同步时机与 verl 原生一致（每个 GBS 训完触发）。
+Fully Async 在 7B 上使用 `require_batches=4`、`param_sync_step=4`，在 30B 上使用 `require_batches=1`、`trigger_parameter_sync_step=8`。AsyncFlow 每完成一个 `train_batch_size` 的训练同步一次权重。
 
-而 fully_async 由于额外引入 `require_batches` 与 `param_sync_step`，其 `staleness` 仅定义数据超发量，而训推版本差则间接通过 `require_batches`、`param_sync_step` 以及 `GBS / mini_bs` 比例控制。
+## 2. 端到端吞吐
 
-与 fully_async best-practice 配置对齐示例：
+`perf/throughput` 表示按 NPU die 数归一化的端到端吞吐（tokens/s/die）。吞吐倍数由表中数值除以同一模型的同步基线计算，保留两位小数。Fully Async 按 Rollout / Train 分配 NPU，AsyncFlow 按 Rollout / Ref / Fwd / Trainer 分配。30B 的三组对照均使用 `bypass_mode=false`。
 
-```text
-# fully_async
-GBS: 512, mini_bs: 32, require_batches: 4, param_sync_step: 4, staleness_threshold: 0.5
-# 含义：数据超发量 = 512 × 1.5，每 4 个 mini_batch 同步一次参数
+| 模型 | 方案 | NPU 分配 | `num_workers` | 吞吐（tokens/s/die） | 相对同步基线 |
+| --- | --- | --- | ---: | ---: | ---: |
+| 7B | verl 同步训练 | 共用 64 | 8 | 59.3 | 1.00× |
+| 7B | Fully Async | 48 / 16 | 8 | 149.66 | 2.52× |
+| 7B | AsyncFlow | 52 / 2 / 2 / 8 | 256 | **226.8** | **3.82×** |
+| 30B | verl 同步训练 | 共用 128 | 512 | 47.74 | 1.00× |
+| 30B | Fully Async | 64 / 64 | 8 | 80.92 | 1.70× |
+| 30B | AsyncFlow | 80 / 8 / 8 / 32 | 256 | **155.93** | **3.27×** |
 
-# 等价 async_flow
-GBS: 128, mini_bs: 32, staleness: 5
-# 含义：数据超发量 = 128 × (5+1)，每 4 (= 128/32) 个 mini_batch 同步一次参数
-```
+下图展示 7B AsyncFlow 实验中 Rollout、Ref、Fwd 和 Trainer 在时间轴上的执行情况。
 
-## 3. 性能结论
+![7B AsyncFlow 各角色的执行时间线](./images/abf5edad-1951-4f88-80fc-4a7d11fc00b0.png)
 
-| 性能指标 | Verl On-Policy | Async Flow | Fully Async |
-| --- | --- | --- | --- |
-| `prompt:2k → response:16k` | All | Rollout-Ref-Fwd-Trainer | Rollout-Train |
-| Cluster NPU 切分 | 64 | 50-2-2-8 | 48-16 |
-| `perf/throughput` | 59.3 | **226.8** | 149.66 |
-| 相对提升 | / | **3.81×** | 2.52× |
+30B 主实验共使用 128 个 NPU die。下图从上到下展示 Actor Fwd、Trainer、Ref 和 Rollout 等角色的执行轨迹。Trainer 每完成 8 个 mini-batch 同步一次权重。
 
-**Trace 分析**
+![30B AsyncFlow 的运行时间线，Rollout、Ref、Fwd 和 Trainer 分别使用 80、8、8 和 32 个 NPU die](./images/qwen3-30b-asyncflow-trace.png)
 
-![Trace 分析](./images/abf5edad-1951-4f88-80fc-4a7d11fc00b0.png)
+## 3. 精度评测
 
-## 4. 精度数据
+### Qwen2.5-Math-7B
 
-### 4.1 reward 曲线
+在同一组下游任务上，比较同步训练与 AsyncFlow 在四个 `staleness` 取值下的评测得分（%）。
 
-![reward 曲线](./images/13f18a70-1ed9-4a6b-9dbb-f760b57a3d99.png)
+| 评测集 | 同步训练 | AsyncFlow（0） | AsyncFlow（1） | AsyncFlow（2） | AsyncFlow（4） |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| GSM8K | 90.98 | 91.89 | 90.98 | **92.42** | 91.28 |
+| MATH 500 | 44.60 | 45.20 | 46.00 | **47.20** | 43.00 |
 
-### 4.2 评测数据
+在这组测量中，`staleness=2` 时两项得分最高。将其调到 4 后，MATH 500 得分降至 43.00，比同步训练低 1.60 个百分点。下图为对应的训练 reward 曲线。
 
-| Benchmark | 同步 RL | 异步 RL `staleness=0` | `staleness=1` | `staleness=2` | `staleness=4` |
-| --- | --- | --- | --- | --- | --- |
-| gsm8k | 90.98 | 91.89 | 90.98 | 92.42 | 91.28 |
-| MATH 500 | 44.60 | 45.20 | 46.00 | 47.20 | 43.00 |
+![7B 同步与异步训练的 reward 曲线](./images/13f18a70-1ed9-4a6b-9dbb-f760b57a3d99.png)
 
-### 4.3 结论
+### Qwen3-30B-A3B-Base
 
-1. 基模相比 RL 的评测指标有所提升，证明当前 **RL 配置整体策略与框架** 在提升数学推理能力上的有效性。
-2. **同步 RL vs 异步 RL（`staleness=0`）**：两者准确率得分基本一致（差异 2% 以内），异步架构在无延迟状态下基本还原了同步架构的收敛精度。
-3. **不同陈旧度（Staleness）对精度的影响**：适度的异步（`staleness ≤ 2`）能维持甚至微幅提升精度，但过高的延迟（`staleness=4`）可能导致部分数据衰退，存在 staleness 配置的 **甜点区**。
+使用 AISBench 对基模和训练 95 步后的同步、异步权重评测 pass@1（%）。
+
+| 评测集 | 基模 | 同步训练（95 步） | AsyncFlow（95 步） |
+| --- | ---: | ---: | ---: |
+| GSM8K | 87.11 | 93.25 | 93.56 |
+| MATH 500 | 48.60 | 53.00 | 51.00 |
+| AIME 2024 | 6.67 | 6.67 | 6.67 |
+
+与同步训练相比，AsyncFlow 的 GSM8K 得分高 0.31 个百分点，MATH 500 低 2.00 个百分点，AIME 2024 得分相同。
+
+另一次训练 reward 对照采用 `train_batch_size=64`、`ppo_mini_batch_size=32`，每个 prompt 采样 4 次。取 `staleness=0` 时，AsyncFlow 与同步训练在 95 步内的平均 reward 曲线接近，按步计算的两条曲线差值的均方根约为 0.064。
