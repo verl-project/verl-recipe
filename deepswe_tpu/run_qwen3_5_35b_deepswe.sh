@@ -4,7 +4,7 @@
 # Defaults are tuned for TPU v7x (2x2x2 FSDP8 x CP2 Ulysses trainer + 6 x 2x2x1 TP2/EP1 FP8 rollout replicas, 64k context,
 # 16 issues x 16 attempts = 256 trajectories/step, prefix caching + 512-token KV blocks, fused EP MoE
 # kernel, on-device fp32 AdamW, Splash block size 1024, frozen MoE router gate, 0.998_1.002 rollout
-# correction band, vLLM async_scheduling disabled for tpu-sync stability).
+# correction band, vLLM async scheduling + trainer step precompile).
 #
 # Preprocess R2E-Gym into non-overlapping train/eval Parquet splits beforehand:
 #   PYTHONPATH=uni-agent python3 deepswe_tpu/prepare_data.py --local-save-dir "${RAY_DATA_HOME}/data/r2e_gym"
@@ -31,7 +31,8 @@ else
   DEEPSWE_MODULE="${DEEPSWE_MODULE:-deepswe_tpu.deepswe}"
 fi
 
-# Topology: trainer 2 hosts x 8 TensorCores (2x2x2), FSDP8 x CP2 Ulysses; 6 rollout replicas of 8 chips (2x2x1), TP8/EP8.
+# Topology: trainer 2 hosts x 8 TensorCores (2x2x2), FSDP8 x CP2 Ulysses; 6 rollout slices of 8 TensorCores (2x2x1)
+# running TP2/EP1 vLLM replicas (ROLLOUT_TENSOR_PARALLEL_SIZE / ROLLOUT_EXPERT_PARALLEL_SIZE).
 export TPU_ACCELERATOR_TYPE="${TPU_ACCELERATOR_TYPE:-tpu7x}"
 export NNODES_TRAINER="${NNODES_TRAINER:-2}"
 export N_CHIPS_TRAINER="${N_CHIPS_TRAINER:-8}"
@@ -131,6 +132,8 @@ export SANDBOX_RUN_ID="${SANDBOX_RUN_ID:-deepswe-$(date +%m%d-%H%M%S)}"
 TPU_MOE_SKIP_PADDED_TOKENS="${TPU_MOE_SKIP_PADDED_TOKENS:-1}"
 TPU_ENABLE_GDN_DYNAMIC_TILING="${TPU_ENABLE_GDN_DYNAMIC_TILING:-1}"
 USE_MOE_FUSED_EP_KERNEL="${USE_MOE_FUSED_EP_KERNEL:-1}"
+# Splash block-size cap of the plugin's SplashAttention. With USE_GRAPH_TRAINER_OPT=True,
+# splash_attention.sa_max_block (SPLASH_MAX_BLOCK) and the explicit block overrides below take precedence.
 SPLASH_MAX_BLOCK_SIZE="${SPLASH_MAX_BLOCK_SIZE-1024}"
 FROZEN_PARAM_REGEX="${FROZEN_PARAM_REGEX-moe.router.gate}"
 # Opt-in: set GDN_ROW_SLOT_LEN=32768 when using an image built with google-pytorch/torchtitan#142.
@@ -268,7 +271,12 @@ if [[ "${USE_GRAPH_TRAINER_OPT,,}" == "true" ]]; then
   export CP_GDN_REDUCE_DTYPE="${CP_GDN_REDUCE_DTYPE:-bfloat16}"
   export OPTIMIZER_COMPILE="${OPTIMIZER_COMPILE:-separate_graph}"
   export SAVE_LAST_N_GDN="${SAVE_LAST_N_GDN:-1}"
-  export GDN_FUSED_CHUNK_SIZE="${GDN_FUSED_CHUNK_SIZE:-128}"
+  # Fused conv1d + GatedDeltaNet (torchtitan#272/#289); needs the kda model kernel (model_kernels=all below).
+  # Set GDN_FUSED_CHUNK_SIZE= (empty) to run the Mosaic KDA kernels instead.
+  export GDN_FUSED_CHUNK_SIZE="${GDN_FUSED_CHUNK_SIZE-128}"
+  # Tokamax KDA max_num_segments pinned for the traced step. The fused GDN keeps every document apart and
+  # ignores it; it still applies to inputs that fall back to the Mosaic KDA kernels (GDN_FUSED_CHUNK_SIZE=).
+  export KDA_DOCUMENT_BUDGET="${KDA_DOCUMENT_BUDGET:-32}"
   # Kernel tuning that used to be TT_* environment variables is torchtitan config now
   # (google-pytorch/torchtitan#273/#281/#282/#283), set through engine_kwargs.tpu below.
   # Splash: SplashAttentionKernelConfig fields (engine_kwargs.tpu.splash_attention) -> SplashAttention(knobs=...).
@@ -305,11 +313,10 @@ if [[ "${USE_GRAPH_TRAINER_OPT,,}" == "true" ]]; then
     "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.mixed_precision_reduce=${MIXED_PRECISION_REDUCE}"
     "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.context_parallel_gdn_strategy=allgather_reducescatter"
     "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.context_parallel_gdn_reduce_dtype=${CP_GDN_REDUCE_DTYPE}"
-    "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.kda_document_budget=32"
+    "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.kda_document_budget=${KDA_DOCUMENT_BUDGET}"
     "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.graph_trainer.memory_policy=tpu_selective"
     "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.graph_trainer.save_regions=['moe.routing','attention.inner_attention']"
     "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.graph_trainer.save_last_n_layers.gated_delta=${SAVE_LAST_N_GDN}"
-    "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.gdn_fused_chunk_size=${GDN_FUSED_CHUNK_SIZE}"
     "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.graph_trainer.optimizer_compile=${OPTIMIZER_COMPILE}"
     "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.graph_trainer.compile_grad_norm=True"
     "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.graph_trainer.graph_split.enabled=True"
@@ -344,6 +351,9 @@ if [[ "${USE_GRAPH_TRAINER_OPT,,}" == "true" ]]; then
     "++ray_kwargs.ray_init.runtime_env.env_vars.VERL_TPU_COMPILED_OPT_STEP='${VERL_TPU_COMPILED_OPT_STEP}'"
     "++ray_kwargs.ray_init.runtime_env.env_vars.VERL_TPU_CPU_OPT_THREADS='${VERL_TPU_CPU_OPT_THREADS}'"
   )
+  if [[ -n "${GDN_FUSED_CHUNK_SIZE}" ]]; then
+    OPTIMIZATION_OVERRIDES+=("++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.gdn_fused_chunk_size=${GDN_FUSED_CHUNK_SIZE}")
+  fi
 fi
 
 MODE_OVERRIDES=(
