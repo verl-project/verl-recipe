@@ -2,8 +2,9 @@
 
 ## Required verl version
 
-Pinned to [verl v0.9.1](https://github.com/verl-project/verl/commit/1876b06d0a3e4e71e06230be10af14492ca8a75b); see [REQUIRED_VERL.txt](REQUIRED_VERL.txt).
-The recipe uses that version's V0 trainer. Set up a fresh checkout with the recipes from the official repository:
+The Qwen3-30B-A3B Ascend FSDP launcher uses the V1 `separate_async` trainer on verl main. Its configuration was checked against [`1b0ab73`](https://github.com/verl-project/verl/commit/1b0ab73ba733ecd8f567b4c6bf326f4fa499ab99). In an Ascend environment with that checkout's NPU dependencies, run `bash recipe/fully_async_policy/shell/dapo_30b_a3b_math_fsdp_npu.sh` from the verl root. Set `MODEL_PATH`, `TRAIN_FILE`, and `TEST_FILE` to your model and parquet paths. Append `--cfg job --resolve` to inspect the configuration.
+
+The V0 launchers are pinned to [verl v0.9.1](https://github.com/verl-project/verl/commit/1876b06d0a3e4e71e06230be10af14492ca8a75b) as recorded in [REQUIRED_VERL.txt](REQUIRED_VERL.txt). To set up those launchers:
 
 ```bash
 git clone https://github.com/verl-project/verl.git verl-v091
