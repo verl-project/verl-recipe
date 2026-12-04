@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # DeepSWE | Qwen3.5-35B-A3B | R2E-Gym + ReAct (uni-agent) | TorchTitan trainer + vLLM rollout | TPU v7x
 #
-# Defaults are tuned for TPU v7x (2x2x2 FSDP8 x CP2 Ulysses trainer + 6 x 2x2x1 TP2/EP1 FP8 rollout replicas, 64k context,
+# Defaults are tuned for TPU v7x (2x2x2 FSDP8 x CP2 Ulysses trainer + 6 x 2x2x1 8xTP1 FP8 rollout hosts, 64k context,
 # 16 issues x 16 attempts = 256 trajectories/step, prefix caching + 512-token KV blocks, fused EP MoE
 # kernel, on-device fp32 AdamW, Splash block size 1024, frozen MoE router gate, 0.998_1.002 rollout
 # correction band, vLLM async_scheduling disabled for tpu-sync stability).
@@ -37,7 +37,8 @@ export NNODES_TRAINER="${NNODES_TRAINER:-2}"
 export N_CHIPS_TRAINER="${N_CHIPS_TRAINER:-8}"
 export NNODES_ROLLOUT="${NNODES_ROLLOUT:-6}"
 export N_CHIPS_ROLLOUT="${N_CHIPS_ROLLOUT:-8}"
-export ROLLOUT_TENSOR_PARALLEL_SIZE="${ROLLOUT_TENSOR_PARALLEL_SIZE:-2}"
+# 8 x TP=1 engines per 2x2x1 host; needs verl-hardware-plugin#218 for zero-copy FP8 expert sync at TP=1.
+export ROLLOUT_TENSOR_PARALLEL_SIZE="${ROLLOUT_TENSOR_PARALLEL_SIZE:-1}"
 export ROLLOUT_EXPERT_PARALLEL_SIZE="${ROLLOUT_EXPERT_PARALLEL_SIZE:-1}"
 export ROLLOUT_LOAD_FORMAT="${ROLLOUT_LOAD_FORMAT:-dummy}"
 export TENSOR_PARALLEL_SIZE="${TENSOR_PARALLEL_SIZE:-1}"
@@ -102,9 +103,10 @@ export PAD_TO_LENGTH_BUCKET="${PAD_TO_LENGTH_BUCKET:-2048}"
 # Sampler, prefix caching, and overlap.
 export MAX_NUM_SEQS="${MAX_NUM_SEQS:-64}"
 export MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-8192}"
-export GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.5}"
+export GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.75}"
 export ENABLE_PREFIX_CACHING="${ENABLE_PREFIX_CACHING:-True}"
 VLLM_BLOCK_SIZE="${VLLM_BLOCK_SIZE-512}"
+VLLM_PREFIX_MATCH_UNIT="${VLLM_PREFIX_MATCH_UNIT-128}"
 # Async scheduling is safe with verl-hardware-plugin#197 merged; precompile hides step-1 compile behind warmup.
 VLLM_ASYNC_SCHEDULING="${VLLM_ASYNC_SCHEDULING:-True}"
 PRECOMPILE_TRAIN_STEP="${PRECOMPILE_TRAIN_STEP:-True}"
@@ -138,9 +140,10 @@ GDN_ROW_SLOT_LEN="${GDN_ROW_SLOT_LEN:-}"
 TPU_SYNC_VERIFY_PARITY="${TPU_SYNC_VERIFY_PARITY:-off}"
 TPU_SYNC_RELEASE_BUFFERS="${TPU_SYNC_RELEASE_BUFFERS:-True}"
 TPU_SYNC_RECEIVE_INTO_VLLM="${TPU_SYNC_RECEIVE_INTO_VLLM:-off}"
-export QUANTIZE_ON_LOAD_PREFIXES="${QUANTIZE_ON_LOAD_PREFIXES:-experts}"
+export QUANTIZE_ON_LOAD_PREFIXES="${QUANTIZE_ON_LOAD_PREFIXES:-experts,shared_expert}"
+export FUSED_MOE_DECODE_KERNEL="${FUSED_MOE_DECODE_KERNEL:-1}"
 export TPU_SLICE_BUILDER_HEARTBEAT_INTERVAL="${TPU_SLICE_BUILDER_HEARTBEAT_INTERVAL:-30m}"
-export VLLM_RAY_EXTRA_ENV_VARS_TO_COPY="${VLLM_RAY_EXTRA_ENV_VARS_TO_COPY:-LIBTPU_INIT_ARGS,TPU_ACCELERATOR_TYPE,TPU_MOE_SKIP_PADDED_TOKENS,TPU_ENABLE_GDN_DYNAMIC_TILING,QUANTIZE_ON_LOAD_PREFIXES,TPU_SLICE_BUILDER_HEARTBEAT_INTERVAL}"
+export VLLM_RAY_EXTRA_ENV_VARS_TO_COPY="${VLLM_RAY_EXTRA_ENV_VARS_TO_COPY:-LIBTPU_INIT_ARGS,TPU_ACCELERATOR_TYPE,TPU_MOE_SKIP_PADDED_TOKENS,TPU_ENABLE_GDN_DYNAMIC_TILING,QUANTIZE_ON_LOAD_PREFIXES,TPU_SLICE_BUILDER_HEARTBEAT_INTERVAL,FUSED_MOE_DECODE_KERNEL}"
 # Advantage estimator: rloo (LOO mean, unscaled) or grpo_loo (LOO mean + LOO std scale, registered in deepswe.py).
 export ADV_ESTIMATOR="${ADV_ESTIMATOR:-grpo_loo}"
 # Rollout correction: token-level TIS paired with geometric-mean (seq_mean_k1) and symmetric K2 (seq_mean_k2)
@@ -234,6 +237,10 @@ OPTIMIZATION_OVERRIDES=(
   "++ray_kwargs.ray_init.runtime_env.env_vars.QUANTIZE_ON_LOAD_PREFIXES='${QUANTIZE_ON_LOAD_PREFIXES}'"
   "++ray_kwargs.ray_init.runtime_env.env_vars.TPU_SLICE_BUILDER_HEARTBEAT_INTERVAL='${TPU_SLICE_BUILDER_HEARTBEAT_INTERVAL}'"
   "++ray_kwargs.ray_init.runtime_env.env_vars.VLLM_RAY_EXTRA_ENV_VARS_TO_COPY='${VLLM_RAY_EXTRA_ENV_VARS_TO_COPY}'"
+  "++ray_kwargs.ray_init.runtime_env.env_vars.FUSED_MOE_DECODE_KERNEL='${FUSED_MOE_DECODE_KERNEL}'"
+  # Trainer sends FP8 experts in the zero-copy layout, so tpu-sync only stages the non-expert weights.
+  "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.rollout_expert_parallel=True"
+  "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.rollout_fp8_moe=True"
 )
 if [[ -n "${PYTHONPATH:-}" ]]; then
   OPTIMIZATION_OVERRIDES+=("++ray_kwargs.ray_init.runtime_env.env_vars.PYTHONPATH='${PYTHONPATH}'")
@@ -253,6 +260,9 @@ else
 fi
 if [[ -n "${VLLM_BLOCK_SIZE}" ]]; then
   OPTIMIZATION_OVERRIDES+=("++actor_rollout_ref.rollout.engine_kwargs.vllm.block_size=${VLLM_BLOCK_SIZE}")
+fi
+if [[ -n "${VLLM_PREFIX_MATCH_UNIT}" ]]; then
+  OPTIMIZATION_OVERRIDES+=("++actor_rollout_ref.rollout.engine_kwargs.vllm.prefix_match_unit=${VLLM_PREFIX_MATCH_UNIT}")
 fi
 if [[ -n "${SPLASH_MAX_BLOCK_SIZE}" ]]; then
   OPTIMIZATION_OVERRIDES+=("++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.splash_max_block_size=${SPLASH_MAX_BLOCK_SIZE}")
