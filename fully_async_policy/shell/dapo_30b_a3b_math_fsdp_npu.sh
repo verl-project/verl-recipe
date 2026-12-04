@@ -72,7 +72,7 @@ fsdp_size=-1
 python3 -m verl.trainer.main_ppo \
     trainer.v1.trainer_mode=separate_async \
     trainer.v1.separate_async.parameter_sync_step=${trigger_parameter_sync_step} \
-    trainer.v1.separate_async.num_warmup_batches=0.75 \
+    trainer.v1.separate_async.num_warmup_batches=0.8 \
     transfer_queue.enable=True \
     data.train_files="${TRAIN_FILE}" \
     data.val_files="${TEST_FILE}" \
