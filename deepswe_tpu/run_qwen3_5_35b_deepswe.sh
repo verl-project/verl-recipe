@@ -4,7 +4,7 @@
 # Defaults are tuned for TPU v7x (2x2x2 FSDP8 x CP2 Ulysses trainer + 6 x 2x2x1 TP2/EP1 FP8 rollout replicas, 64k context,
 # 16 issues x 16 attempts = 256 trajectories/step, prefix caching + 512-token KV blocks, fused EP MoE
 # kernel, on-device fp32 AdamW, Splash block size 1024, frozen MoE router gate, 0.998_1.002 rollout
-# correction band, vLLM async_scheduling disabled for tpu-sync stability).
+# correction band, vLLM async scheduling + trainer step precompile).
 #
 # Preprocess R2E-Gym into non-overlapping train/eval Parquet splits beforehand:
 #   PYTHONPATH=uni-agent python3 deepswe_tpu/prepare_data.py --local-save-dir "${RAY_DATA_HOME}/data/r2e_gym"
@@ -31,7 +31,8 @@ else
   DEEPSWE_MODULE="${DEEPSWE_MODULE:-deepswe_tpu.deepswe}"
 fi
 
-# Topology: trainer 2 hosts x 8 TensorCores (2x2x2), FSDP8 x CP2 Ulysses; 6 rollout replicas of 8 chips (2x2x1), TP8/EP8.
+# Topology: trainer 2 hosts x 8 TensorCores (2x2x2), FSDP8 x CP2 Ulysses; 6 rollout slices of 8 TensorCores (2x2x1)
+# running TP2/EP1 vLLM replicas (ROLLOUT_TENSOR_PARALLEL_SIZE / ROLLOUT_EXPERT_PARALLEL_SIZE).
 export TPU_ACCELERATOR_TYPE="${TPU_ACCELERATOR_TYPE:-tpu7x}"
 export NNODES_TRAINER="${NNODES_TRAINER:-2}"
 export N_CHIPS_TRAINER="${N_CHIPS_TRAINER:-8}"
@@ -131,6 +132,8 @@ export SANDBOX_RUN_ID="${SANDBOX_RUN_ID:-deepswe-$(date +%m%d-%H%M%S)}"
 TPU_MOE_SKIP_PADDED_TOKENS="${TPU_MOE_SKIP_PADDED_TOKENS:-1}"
 TPU_ENABLE_GDN_DYNAMIC_TILING="${TPU_ENABLE_GDN_DYNAMIC_TILING:-1}"
 USE_MOE_FUSED_EP_KERNEL="${USE_MOE_FUSED_EP_KERNEL:-1}"
+# Splash block-size cap of the plugin's SplashAttention. With USE_GRAPH_TRAINER_OPT=True,
+# splash_attention.sa_max_block (SPLASH_MAX_BLOCK) and the explicit block overrides below take precedence.
 SPLASH_MAX_BLOCK_SIZE="${SPLASH_MAX_BLOCK_SIZE-1024}"
 FROZEN_PARAM_REGEX="${FROZEN_PARAM_REGEX-moe.router.gate}"
 # Opt-in: set GDN_ROW_SLOT_LEN=32768 when using an image built with google-pytorch/torchtitan#142.
@@ -267,35 +270,39 @@ if [[ "${USE_GRAPH_TRAINER_OPT,,}" == "true" ]]; then
   export MIXED_PRECISION_REDUCE="${MIXED_PRECISION_REDUCE:-bfloat16}"
   export CP_GDN_REDUCE_DTYPE="${CP_GDN_REDUCE_DTYPE:-bfloat16}"
   export OPTIMIZER_COMPILE="${OPTIMIZER_COMPILE:-separate_graph}"
-  export SAVE_LAST_N_GDN="${SAVE_LAST_N_GDN:-3}"
-  export TT_SPLASH_USE_TOKAMAX="${TT_SPLASH_USE_TOKAMAX:-1}"
-  export TT_TOKAMAX_STACKED_Q="${TT_TOKAMAX_STACKED_Q:-4}"
-  export TT_TOKAMAX_FWD_EXP_SCHED="${TT_TOKAMAX_FWD_EXP_SCHED:-1}"
-  export TT_TOKAMAX_TBWD="${TT_TOKAMAX_TBWD:-0}"
-  export TT_SPLASH_BLOCK_Q="${TT_SPLASH_BLOCK_Q:-1024}"
-  export TT_SPLASH_BLOCK_KV="${TT_SPLASH_BLOCK_KV:-2048}"
-  export TT_SPLASH_MAX_COMPUTE_BLOCK="${TT_SPLASH_MAX_COMPUTE_BLOCK:-512}"
-  export TT_SPLASH_BLOCK_Q_DKV="${TT_SPLASH_BLOCK_Q_DKV:-2048}"
-  export TT_SPLASH_BLOCK_KV_DKV="${TT_SPLASH_BLOCK_KV_DKV:-2048}"
-  export TT_SPLASH_MAX_BLOCK="${TT_SPLASH_MAX_BLOCK:-2048}"
-  export TT_SPLASH_MAX_DOC_LEN="${TT_SPLASH_MAX_DOC_LEN:-0}"
-  export TT_SPLASH_FUSED_BWD_MAX_GIB="${TT_SPLASH_FUSED_BWD_MAX_GIB:-18.0}"
-  export TT_USE_MAXTEXT_GDN="${TT_USE_MAXTEXT_GDN:-1}"
-  export TT_MAXTEXT_GDN_BWD_LAYOUT="${TT_MAXTEXT_GDN_BWD_LAYOUT:-all}"
-  export TT_MAXTEXT_GDN_BF16_STATES="${TT_MAXTEXT_GDN_BF16_STATES:-1}"
-  export TT_GDN_SKIP_FINAL_CONV_STATE="${TT_GDN_SKIP_FINAL_CONV_STATE:-1}"
-  export TT_GDN_PALLAS_CONV_64K="${TT_GDN_PALLAS_CONV_64K:-1}"
-  export TT_GDN_PALLAS_CONV_FWD_64K="${TT_GDN_PALLAS_CONV_FWD_64K:-0}"
-  export TT_FOREACH_GRAD_ACCUM="${TT_FOREACH_GRAD_ACCUM:-1}"
-  export TT_MOE_VPU_GATHER_BWD="${TT_MOE_VPU_GATHER_BWD:-1}"
-  export TT_EXPERT_AG_UNDER_GDN="${TT_EXPERT_AG_UNDER_GDN:-1}"
-  export TT_PAIRED_DINPUT="${TT_PAIRED_DINPUT:-1}"
-  export TT_MOE_BF16_COMBINE="${TT_MOE_BF16_COMBINE:-1}"
-  export TT_MOE_REUSE_INVERSE_PERM="${TT_MOE_REUSE_INVERSE_PERM:-1}"
+  export SAVE_LAST_N_GDN="${SAVE_LAST_N_GDN:-1}"
+  # Fused conv1d + GatedDeltaNet (torchtitan#272/#289); needs the kda model kernel (model_kernels=all below).
+  # Set GDN_FUSED_CHUNK_SIZE= (empty) to run the Mosaic KDA kernels instead.
+  export GDN_FUSED_CHUNK_SIZE="${GDN_FUSED_CHUNK_SIZE-128}"
+  # Tokamax KDA max_num_segments pinned for the traced step. The fused GDN keeps every document apart and
+  # ignores it; it still applies to inputs that fall back to the Mosaic KDA kernels (GDN_FUSED_CHUNK_SIZE=).
+  export KDA_DOCUMENT_BUDGET="${KDA_DOCUMENT_BUDGET:-32}"
+  # Kernel tuning that used to be TT_* environment variables is torchtitan config now
+  # (google-pytorch/torchtitan#273/#281/#282/#283), set through engine_kwargs.tpu below.
+  # Splash: SplashAttentionKernelConfig fields (engine_kwargs.tpu.splash_attention) -> SplashAttention(knobs=...).
+  export SPLASH_USE_TOKAMAX="${SPLASH_USE_TOKAMAX:-True}"
+  export SPLASH_TOKAMAX_STACKED_Q="${SPLASH_TOKAMAX_STACKED_Q:-4}"
+  export SPLASH_TOKAMAX_FWD_EXP_SCHED="${SPLASH_TOKAMAX_FWD_EXP_SCHED:-True}"
+  export SPLASH_TOKAMAX_TBWD="${SPLASH_TOKAMAX_TBWD:-False}"
+  export SPLASH_BLOCK_Q="${SPLASH_BLOCK_Q:-1024}"
+  export SPLASH_BLOCK_KV="${SPLASH_BLOCK_KV:-2048}"
+  export SPLASH_MAX_COMPUTE_BLOCK="${SPLASH_MAX_COMPUTE_BLOCK:-512}"
+  export SPLASH_BLOCK_Q_DKV="${SPLASH_BLOCK_Q_DKV:-2048}"
+  export SPLASH_BLOCK_KV_DKV="${SPLASH_BLOCK_KV_DKV:-2048}"
+  export SPLASH_MAX_BLOCK="${SPLASH_MAX_BLOCK:-2048}"
+  export SPLASH_FUSED_BWD_MAX_GIB="${SPLASH_FUSED_BWD_MAX_GIB:-18.0}"
+  # Graph trainer (TpuGraphTrainerCompileConfig, #273), MoE overrides (#282/#283), LCE forward tiles (#283).
+  export FOREACH_GRAD_ACCUM="${FOREACH_GRAD_ACCUM:-True}"
+  export EXPERT_AG_UNDER_GDN="${EXPERT_AG_UNDER_GDN:-True}"
+  export MOE_ROUTER_VPU_GATHER_BWD="${MOE_ROUTER_VPU_GATHER_BWD:-True}"
+  export MOE_PAIRED_FUSED_DINPUT="${MOE_PAIRED_FUSED_DINPUT:-True}"
+  export MOE_BF16_COMBINE="${MOE_BF16_COMBINE:-True}"
+  export MOE_REUSE_INVERSE_PERM="${MOE_REUSE_INVERSE_PERM:-True}"
+  export LCE_FWD_BLOCK_SIZES="${LCE_FWD_BLOCK_SIZES:-[1024,2048,2560]}"
+  # Plugin (VERL_TPU_*) environment knobs, unchanged.
   export VERL_TPU_MOE_TILE_M="${VERL_TPU_MOE_TILE_M:-512}"
   export VERL_TPU_SCALE_BEFORE_W2="${VERL_TPU_SCALE_BEFORE_W2:-1}"
   export VERL_TPU_LCE_BLOCKS="${VERL_TPU_LCE_BLOCKS:-1024,256,2560}"
-  export TT_LCE_FWD_BLOCKS="${TT_LCE_FWD_BLOCKS:-1024,2048,2560}"
   export VERL_TPU_BIN_SLOT_LEN="${VERL_TPU_BIN_SLOT_LEN:-65536}"
   export VERL_TPU_ASYNC_MB_ENQUEUE="${VERL_TPU_ASYNC_MB_ENQUEUE:-1}"
   export VERL_TPU_COMPILED_OPT_STEP="${VERL_TPU_COMPILED_OPT_STEP:-1}"
@@ -306,7 +313,7 @@ if [[ "${USE_GRAPH_TRAINER_OPT,,}" == "true" ]]; then
     "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.mixed_precision_reduce=${MIXED_PRECISION_REDUCE}"
     "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.context_parallel_gdn_strategy=allgather_reducescatter"
     "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.context_parallel_gdn_reduce_dtype=${CP_GDN_REDUCE_DTYPE}"
-    "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.kda_document_budget=32"
+    "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.kda_document_budget=${KDA_DOCUMENT_BUDGET}"
     "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.graph_trainer.memory_policy=tpu_selective"
     "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.graph_trainer.save_regions=['moe.routing','attention.inner_attention']"
     "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.graph_trainer.save_last_n_layers.gated_delta=${SAVE_LAST_N_GDN}"
@@ -318,39 +325,35 @@ if [[ "${USE_GRAPH_TRAINER_OPT,,}" == "true" ]]; then
     "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.graph_trainer.graph_split.backward_partition_mode=fsdp_pipeline"
     "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.graph_trainer.graph_split.expert_all_gathers_under_splash=True"
     "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.graph_trainer.graph_split.forward_isolate_prefix=True"
-    "++ray_kwargs.ray_init.runtime_env.env_vars.TT_SPLASH_USE_TOKAMAX='${TT_SPLASH_USE_TOKAMAX}'"
-    "++ray_kwargs.ray_init.runtime_env.env_vars.TT_TOKAMAX_STACKED_Q='${TT_TOKAMAX_STACKED_Q}'"
-    "++ray_kwargs.ray_init.runtime_env.env_vars.TT_TOKAMAX_FWD_EXP_SCHED='${TT_TOKAMAX_FWD_EXP_SCHED}'"
-    "++ray_kwargs.ray_init.runtime_env.env_vars.TT_TOKAMAX_TBWD='${TT_TOKAMAX_TBWD}'"
-    "++ray_kwargs.ray_init.runtime_env.env_vars.TT_SPLASH_BLOCK_Q='${TT_SPLASH_BLOCK_Q}'"
-    "++ray_kwargs.ray_init.runtime_env.env_vars.TT_SPLASH_BLOCK_KV='${TT_SPLASH_BLOCK_KV}'"
-    "++ray_kwargs.ray_init.runtime_env.env_vars.TT_SPLASH_MAX_COMPUTE_BLOCK='${TT_SPLASH_MAX_COMPUTE_BLOCK}'"
-    "++ray_kwargs.ray_init.runtime_env.env_vars.TT_SPLASH_BLOCK_Q_DKV='${TT_SPLASH_BLOCK_Q_DKV}'"
-    "++ray_kwargs.ray_init.runtime_env.env_vars.TT_SPLASH_BLOCK_KV_DKV='${TT_SPLASH_BLOCK_KV_DKV}'"
-    "++ray_kwargs.ray_init.runtime_env.env_vars.TT_SPLASH_MAX_BLOCK='${TT_SPLASH_MAX_BLOCK}'"
-    "++ray_kwargs.ray_init.runtime_env.env_vars.TT_SPLASH_MAX_DOC_LEN='${TT_SPLASH_MAX_DOC_LEN}'"
-    "++ray_kwargs.ray_init.runtime_env.env_vars.TT_SPLASH_FUSED_BWD_MAX_GIB='${TT_SPLASH_FUSED_BWD_MAX_GIB}'"
-    "++ray_kwargs.ray_init.runtime_env.env_vars.TT_USE_MAXTEXT_GDN='${TT_USE_MAXTEXT_GDN}'"
-    "++ray_kwargs.ray_init.runtime_env.env_vars.TT_MAXTEXT_GDN_BWD_LAYOUT='${TT_MAXTEXT_GDN_BWD_LAYOUT}'"
-    "++ray_kwargs.ray_init.runtime_env.env_vars.TT_MAXTEXT_GDN_BF16_STATES='${TT_MAXTEXT_GDN_BF16_STATES}'"
-    "++ray_kwargs.ray_init.runtime_env.env_vars.TT_GDN_SKIP_FINAL_CONV_STATE='${TT_GDN_SKIP_FINAL_CONV_STATE}'"
-    "++ray_kwargs.ray_init.runtime_env.env_vars.TT_GDN_PALLAS_CONV_64K='${TT_GDN_PALLAS_CONV_64K}'"
-    "++ray_kwargs.ray_init.runtime_env.env_vars.TT_GDN_PALLAS_CONV_FWD_64K='${TT_GDN_PALLAS_CONV_FWD_64K}'"
-    "++ray_kwargs.ray_init.runtime_env.env_vars.TT_FOREACH_GRAD_ACCUM='${TT_FOREACH_GRAD_ACCUM}'"
-    "++ray_kwargs.ray_init.runtime_env.env_vars.TT_MOE_VPU_GATHER_BWD='${TT_MOE_VPU_GATHER_BWD}'"
-    "++ray_kwargs.ray_init.runtime_env.env_vars.TT_EXPERT_AG_UNDER_GDN='${TT_EXPERT_AG_UNDER_GDN}'"
-    "++ray_kwargs.ray_init.runtime_env.env_vars.TT_PAIRED_DINPUT='${TT_PAIRED_DINPUT}'"
-    "++ray_kwargs.ray_init.runtime_env.env_vars.TT_MOE_BF16_COMBINE='${TT_MOE_BF16_COMBINE}'"
-    "++ray_kwargs.ray_init.runtime_env.env_vars.TT_MOE_REUSE_INVERSE_PERM='${TT_MOE_REUSE_INVERSE_PERM}'"
+    "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.splash_attention.sa_use_tokamax=${SPLASH_USE_TOKAMAX}"
+    "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.splash_attention.sa_tokamax_num_stacked_q_heads=${SPLASH_TOKAMAX_STACKED_Q}"
+    "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.splash_attention.sa_tokamax_fwd_use_experimental_scheduler=${SPLASH_TOKAMAX_FWD_EXP_SCHED}"
+    "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.splash_attention.use_transposed_bwd=${SPLASH_TOKAMAX_TBWD}"
+    "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.splash_attention.sa_block_q_override=${SPLASH_BLOCK_Q}"
+    "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.splash_attention.sa_block_kv_override=${SPLASH_BLOCK_KV}"
+    "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.splash_attention.sa_max_compute_block=${SPLASH_MAX_COMPUTE_BLOCK}"
+    "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.splash_attention.sa_block_q_dkv_override=${SPLASH_BLOCK_Q_DKV}"
+    "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.splash_attention.sa_block_kv_dkv_override=${SPLASH_BLOCK_KV_DKV}"
+    "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.splash_attention.sa_max_block=${SPLASH_MAX_BLOCK}"
+    "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.splash_attention.sa_fused_bwd_max_gib=${SPLASH_FUSED_BWD_MAX_GIB}"
+    "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.graph_trainer.foreach_grad_accum=${FOREACH_GRAD_ACCUM}"
+    "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.graph_trainer.graph_split.expert_all_gathers_under_gdn=${EXPERT_AG_UNDER_GDN}"
+    "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.moe_router_vpu_gather_bwd=${MOE_ROUTER_VPU_GATHER_BWD}"
+    "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.moe_paired_fused_dinput=${MOE_PAIRED_FUSED_DINPUT}"
+    "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.moe_bf16_combine=${MOE_BF16_COMBINE}"
+    "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.moe_reuse_inverse_perm=${MOE_REUSE_INVERSE_PERM}"
+    "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.lce_fwd_block_sizes=${LCE_FWD_BLOCK_SIZES}"
     "++ray_kwargs.ray_init.runtime_env.env_vars.VERL_TPU_MOE_TILE_M='${VERL_TPU_MOE_TILE_M}'"
     "++ray_kwargs.ray_init.runtime_env.env_vars.VERL_TPU_SCALE_BEFORE_W2='${VERL_TPU_SCALE_BEFORE_W2}'"
     "++ray_kwargs.ray_init.runtime_env.env_vars.VERL_TPU_LCE_BLOCKS='${VERL_TPU_LCE_BLOCKS}'"
-    "++ray_kwargs.ray_init.runtime_env.env_vars.TT_LCE_FWD_BLOCKS='${TT_LCE_FWD_BLOCKS}'"
     "++ray_kwargs.ray_init.runtime_env.env_vars.VERL_TPU_BIN_SLOT_LEN='${VERL_TPU_BIN_SLOT_LEN}'"
     "++ray_kwargs.ray_init.runtime_env.env_vars.VERL_TPU_ASYNC_MB_ENQUEUE='${VERL_TPU_ASYNC_MB_ENQUEUE}'"
     "++ray_kwargs.ray_init.runtime_env.env_vars.VERL_TPU_COMPILED_OPT_STEP='${VERL_TPU_COMPILED_OPT_STEP}'"
     "++ray_kwargs.ray_init.runtime_env.env_vars.VERL_TPU_CPU_OPT_THREADS='${VERL_TPU_CPU_OPT_THREADS}'"
   )
+  if [[ -n "${GDN_FUSED_CHUNK_SIZE}" ]]; then
+    OPTIMIZATION_OVERRIDES+=("++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.gdn_fused_chunk_size=${GDN_FUSED_CHUNK_SIZE}")
+  fi
 fi
 
 MODE_OVERRIDES=(
