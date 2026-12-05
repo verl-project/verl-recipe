@@ -2,18 +2,21 @@
 # DeepSWE | Qwen3.5-397B-A17B | R2E-Gym + ReAct (uni-agent) | TorchTitan trainer + FP8 vLLM rollout | TPU v7x
 #
 # Defaults are the best configuration validated end to end on TPU v7x (640 chips: a 128-chip trainer + 128 x 2x2x1
-# rollout replicas; 60 RL steps, mean step time 200.4 s, 80.0% peak val70 pass@1):
+# rollout replicas). The Dec 4 60-step run (mean step time 200.4 s, 80.0% peak val70 pass@1) plus three rollout-side
+# changes that cut the mean step time of its first 10 steps from 226 s to 150 s at the same reward: FP8 shared expert
+# on load, stateful_shell command_timeout 60 s and the weight-sync parity check off.
 #   - Trainer: graph_trainer, TP=1, CP=2 Ulysses, DP_shard=128, EP=8 Ring-of-Experts with chunked no-drop overflow
 #     (capacity factor 3.0, 2 token chunks) plus window routing / fused W13 gather, per-rank FFD packing into
 #     65536-token rows balanced across ranks by verl's trainer.balance_batch, Gated DeltaNet CP all_to_all, bf16 params
 #     + fp32 masters + host AdamW, bf16 gradient reduce-scatter, forward parameter-gather prefetch and deferred-RS pins,
 #     train step precompiled during warmup.
-#   - Rollout: 128 x 2x2x1 replicas (TP8/EP8) with on-load FP8 MoE quantization and dummy weight load, async scheduling,
-#     32768 batched tokens per vLLM step, mamba_cache_mode=align, DVFS p-state 7.
+#   - Rollout: 128 x 2x2x1 replicas (TP8/EP8) with on-load FP8 quantization of the routed and shared experts and dummy
+#     weight load, async scheduling, 32768 batched tokens per vLLM step, mamba_cache_mode=align, DVFS p-state 7.
 #   - 64k context (8k prompt + 56k response), GRPO-LOO, bypass mode, constant LR 2e-6, wait off-policy with 4 batches
 #     in flight (num_warmup_batches=4 on the validated pre-#8203 verl; watermark_batches=4 + max_outstanding_batches=5
-#     on verl with #8203), max_off_policy_threshold=5, optional staggered initial dispatch, lookahead sandbox warming,
-#     agent sessions dispatched as Ray tasks (CONCURRENCY=4096, GATEWAY_COUNT=64).
+#     on verl with #8203), max_off_policy_threshold=5, staggered initial dispatch (175/75 s; a no-op on a verl
+#     without the patch), lookahead sandbox warming, agent sessions dispatched as Ray tasks (CONCURRENCY=4096, GATEWAY_COUNT=64), 30 agent turns with a 60 s
+#     shell command timeout (task_config.yaml).
 # A run only needs the data, sandbox and logging variables (see README.md, "Qwen3.5-397B").
 #
 # Required companion changes (see README.md for the exact versions):
@@ -21,12 +24,14 @@
 #     verl with #8978 fails at import. The staggered initial dispatch (VERL_INITIAL_DISPATCH_*) only shortens step 1
 #     and is a no-op on a verl without it; verl#9039 (draft) adds it on top of #8203.
 #   - uni-agent with verl-project/uni-agent#375 (Ray SPREAD scheduling for ray_task runners at 4096 concurrency).
-#   - verl-hardware-plugin main >= 35d486347 (precompile_train_step #193, vLLM async scheduling fix #197) plus #200
-#     (forwards the VERL_TPU_EP_* knobs below).
-#   - torchtitan with #232/#244/#250 (64K kernels, stacked Tokamax splash tiles), #253/#251 (no-drop chunked EP
-#     overflow), #243 (Ring-of-Experts window routing, moe.roe_routing save region, graph_split prefetch/pin options)
-#     and #252. On a torchtitan without #243 set USE_ROE_GRAPH_OPTS=False; on one without #253 set
-#     EP_CAPACITY_FACTOR=8.0 EP_TOKEN_CHUNKS=8 (tokens above capacity are dropped otherwise).
+#   - verl-hardware-plugin main >= 1a6b047 (precompile_train_step #193, vLLM async scheduling fix #197, FP8
+#     shared_expert direct install #201) plus #200 (forwards the VERL_TPU_EP_* knobs below).
+#   - torchtitan: the validated tree is branch google-pytorch/torchtitan jialeic/q397-repro-20261202 @ 394910b48.
+#     main has #232, #250, #251 and #243 merged, but the merged #243 dropped the graph_split pin options
+#     (USE_GRAPH_SPLIT_PIN_OPTS=False on main), #253 (no-drop chunked EP overflow) is still open, and the TT_SPLASH_* /
+#     TT_TOKAMAX_STACKED_Q / TT_EXPERT_AG_UNDER_GDN kernel knobs come from #244 (open; being split into #281-#283).
+#     On a torchtitan without #243 set USE_ROE_GRAPH_OPTS=False; on one without #253 set EP_CAPACITY_FACTOR=8.0
+#     EP_TOKEN_CHUNKS=8 (tokens above capacity are dropped otherwise).
 #
 # Delegates launcher wiring and Hydra overrides to run_qwen3_5_35b_deepswe.sh.
 
@@ -107,10 +112,14 @@ export GDN_ROW_SLOT_LEN="${GDN_ROW_SLOT_LEN:-}"
 # similar workload before the engine packs it. The [tpu_pack] log line shows micro-batches per rank and the row fill.
 export USE_DYNAMIC_BSZ="${USE_DYNAMIC_BSZ:-True}"
 export VERL_TPU_BIN_SLOT_LEN="${VERL_TPU_BIN_SLOT_LEN:-65536}"
-# Ring-of-Experts window routing + graph_trainer prefetch/pin options (google-pytorch/torchtitan#243; the
+# Ring-of-Experts window routing + graph_trainer forward-prefetch options (google-pytorch/torchtitan#243; the
 # VERL_TPU_EP_ROE_* env vars are forwarded by verl-hardware-plugin#200). Set USE_ROE_GRAPH_OPTS=False on a torchtitan
 # without #243: the graph_split / moe.roe_routing overrides below would otherwise fail option validation.
 export USE_ROE_GRAPH_OPTS="${USE_ROE_GRAPH_OPTS:-True}"
+# graph_split SparseCore pin options (forward_prefetch_pin_fraction, backward_pin_deferred_rs_*). These exist on the
+# validated torchtitan branch (pre-merge #243) but were dropped from #243 before it merged, so set
+# USE_GRAPH_SPLIT_PIN_OPTS=False on torchtitan main (the options would fail validation there).
+export USE_GRAPH_SPLIT_PIN_OPTS="${USE_GRAPH_SPLIT_PIN_OPTS:-True}"
 export VERL_TPU_EP_ROE_WINDOW_ROUTING="${VERL_TPU_EP_ROE_WINDOW_ROUTING:-1}"
 export VERL_TPU_EP_ROE_SAVE_ROUTING_METADATA="${VERL_TPU_EP_ROE_SAVE_ROUTING_METADATA:-1}"
 export VERL_TPU_EP_ROE_REDUCE_BLOCK_SIZE="${VERL_TPU_EP_ROE_REDUCE_BLOCK_SIZE:-1792}"
@@ -125,7 +134,12 @@ export N_CHIPS_ROLLOUT="${N_CHIPS_ROLLOUT:-8}"
 export ROLLOUT_TENSOR_PARALLEL_SIZE="${ROLLOUT_TENSOR_PARALLEL_SIZE:-8}"
 export ROLLOUT_EXPERT_PARALLEL_SIZE="${ROLLOUT_EXPERT_PARALLEL_SIZE:-8}"
 export ROLLOUT_LOAD_FORMAT="${ROLLOUT_LOAD_FORMAT:-dummy}"
-export QUANTIZE_ON_LOAD_PREFIXES="${QUANTIZE_ON_LOAD_PREFIXES:-experts}"
+# FP8 on load for the routed experts and the shared expert (vllm-torchtpu c241a7d3 or later; the shared expert needs
+# verl-hardware-plugin#201 in the tpu-sync direct install). Quantizing the shared expert too cut the rollout-bound
+# step time by about 25% at the same reward (10-step A/B on 640 chips). Keep FUSED_MOE_DECODE_KERNEL off and the
+# default (flash) attention backend: with the EP8 direct install, the fused shared+routed decode kernel produced
+# one-turn zero-reward episodes and attention_backend=CUSTOM stalled rollouts for minutes in the same A/B.
+export QUANTIZE_ON_LOAD_PREFIXES="${QUANTIZE_ON_LOAD_PREFIXES:-experts,shared_expert}"
 # vllm-torchtpu quantizes the experts to FP8 at load time in fp32 chunks of this many bytes (its default is 1 GiB).
 # On a one-host 2x2x1 replica that default leaves almost no HBM headroom at startup, so use 256 MiB chunks.
 export TPU_MOE_REQUANT_CHUNK_BYTES="${TPU_MOE_REQUANT_CHUNK_BYTES:-268435456}"
@@ -195,7 +209,9 @@ export VERL_SANDBOX_LOOKAHEAD="${VERL_SANDBOX_LOOKAHEAD:-1}"
 export TPU_MOE_SKIP_PADDED_TOKENS="${TPU_MOE_SKIP_PADDED_TOKENS:-1}"
 export TPU_ENABLE_GDN_DYNAMIC_TILING="${TPU_ENABLE_GDN_DYNAMIC_TILING:-1}"
 export USE_MOE_FUSED_EP_KERNEL="${USE_MOE_FUSED_EP_KERNEL:-1}"
-export TPU_SYNC_VERIFY_PARITY="${TPU_SYNC_VERIFY_PARITY:-norm}"
+# Weight-sync parity check: off, like the 35B default. "norm" is a debugging aid; on 397B it costs about 8 s of trainer
+# time plus 3 s of paused rollout per sync (get_model_weights_stats on 128 replicas).
+export TPU_SYNC_VERIFY_PARITY="${TPU_SYNC_VERIFY_PARITY:-off}"
 export TPU_SYNC_RELEASE_BUFFERS="${TPU_SYNC_RELEASE_BUFFERS:-True}"
 
 # RL algorithm & rollout correction
@@ -256,14 +272,18 @@ if [[ "${USE_ROE_GRAPH_OPTS,,}" == "true" ]]; then
   EXTRA_397B_OVERRIDES+=(
     "++${_GS}.pipeline_kinds=[rs]"
     "++${_GS}.forward_prefetch_parameter_gathers=True"
-    "++${_GS}.forward_prefetch_pin_fraction=0.4"
-    "++${_GS}.backward_pin_deferred_rs_fraction=0.75"
-    "++${_GS}.backward_pin_deferred_rs_max_bytes=150000000"
     "++ray_kwargs.ray_init.runtime_env.env_vars.VERL_TPU_EP_ROE_WINDOW_ROUTING='${VERL_TPU_EP_ROE_WINDOW_ROUTING}'"
     "++ray_kwargs.ray_init.runtime_env.env_vars.VERL_TPU_EP_ROE_SAVE_ROUTING_METADATA='${VERL_TPU_EP_ROE_SAVE_ROUTING_METADATA}'"
     "++ray_kwargs.ray_init.runtime_env.env_vars.VERL_TPU_EP_ROE_REDUCE_BLOCK_SIZE='${VERL_TPU_EP_ROE_REDUCE_BLOCK_SIZE}'"
     "++ray_kwargs.ray_init.runtime_env.env_vars.VERL_TPU_EP_ROE_FUSED_W13_GATHER='${VERL_TPU_EP_ROE_FUSED_W13_GATHER}'"
   )
+  if [[ "${USE_GRAPH_SPLIT_PIN_OPTS,,}" == "true" ]]; then
+    EXTRA_397B_OVERRIDES+=(
+      "++${_GS}.forward_prefetch_pin_fraction=0.4"
+      "++${_GS}.backward_pin_deferred_rs_fraction=0.75"
+      "++${_GS}.backward_pin_deferred_rs_max_bytes=150000000"
+    )
+  fi
 fi
 
 exec bash "${SCRIPT_DIR}/run_qwen3_5_35b_deepswe.sh" \

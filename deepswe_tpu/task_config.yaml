@@ -19,7 +19,9 @@
     tools:
       - name: str_replace_editor
       - name: stateful_shell
-        command_timeout: 120
+        # 60 s per shell command, matching the reference DeepSWE agent config. 120 s let a few runaway test commands
+        # per step hold the whole batch back (slowest 397B episodes spent 250-390 s in tools) at no reward gain.
+        command_timeout: 60
         env_vars:
           PAGER: "cat"
           GIT_PAGER: "cat"
