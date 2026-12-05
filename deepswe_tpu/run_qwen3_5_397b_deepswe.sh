@@ -8,8 +8,9 @@
 #     65536-token rows balanced across ranks by verl's trainer.balance_batch, Gated DeltaNet CP all_to_all, bf16 params
 #     + fp32 masters + host AdamW, bf16 gradient reduce-scatter, forward parameter-gather prefetch and deferred-RS pins,
 #     train step precompiled during warmup.
-#   - Rollout: 128 x 2x2x1 replicas (TP8/EP8) with on-load FP8 MoE quantization and dummy weight load, async scheduling,
-#     32768 batched tokens per vLLM step, mamba_cache_mode=align, DVFS p-state 7.
+#   - Rollout: 128 x 2x2x1 replicas (TP8/EP8) with on-load FP8 MoE quantization (routed + shared experts) and dummy
+#     weight load, fused MoE decode kernel, batched ragged paged attention (CUSTOM attention backend), async
+#     scheduling, 32768 batched tokens per vLLM step, mamba_cache_mode=align, DVFS p-state 7.
 #   - 64k context (8k prompt + 56k response), GRPO-LOO, bypass mode, constant LR 2e-6, wait off-policy
 #     (watermark_batches=4, max_outstanding_batches=5, max_off_policy_threshold=5; optional staggered initial dispatch),
 #     lookahead sandbox warming, agent sessions dispatched as Ray tasks (CONCURRENCY=4096, GATEWAY_COUNT=64).
@@ -123,12 +124,13 @@ export N_CHIPS_ROLLOUT="${N_CHIPS_ROLLOUT:-8}"
 export ROLLOUT_TENSOR_PARALLEL_SIZE="${ROLLOUT_TENSOR_PARALLEL_SIZE:-8}"
 export ROLLOUT_EXPERT_PARALLEL_SIZE="${ROLLOUT_EXPERT_PARALLEL_SIZE:-8}"
 export ROLLOUT_LOAD_FORMAT="${ROLLOUT_LOAD_FORMAT:-dummy}"
-export QUANTIZE_ON_LOAD_PREFIXES="${QUANTIZE_ON_LOAD_PREFIXES:-experts}"
+# Quantize the shared expert to FP8 too: the fused MoE decode kernel below runs it inside the EP kernel.
+export QUANTIZE_ON_LOAD_PREFIXES="${QUANTIZE_ON_LOAD_PREFIXES:-experts,shared_expert}"
 # vllm-torchtpu quantizes the experts to FP8 at load time in fp32 chunks of this many bytes (its default is 1 GiB).
 # On a one-host 2x2x1 replica that default leaves almost no HBM headroom at startup, so use 256 MiB chunks.
 export TPU_MOE_REQUANT_CHUNK_BYTES="${TPU_MOE_REQUANT_CHUNK_BYTES:-268435456}"
 # Env vars vLLM copies to its Ray workers. LIBTPU_INIT_ARGS carries TPU_DVFS_P_STATE to the rollout workers.
-export VLLM_RAY_EXTRA_ENV_VARS_TO_COPY="${VLLM_RAY_EXTRA_ENV_VARS_TO_COPY:-QUANTIZE_ON_LOAD_PREFIXES,TPU_MOE_REQUANT_CHUNK_BYTES,LIBTPU_INIT_ARGS,TPU_SLICE_BUILDER_HEARTBEAT_INTERVAL}"
+export VLLM_RAY_EXTRA_ENV_VARS_TO_COPY="${VLLM_RAY_EXTRA_ENV_VARS_TO_COPY:-QUANTIZE_ON_LOAD_PREFIXES,TPU_MOE_REQUANT_CHUNK_BYTES,LIBTPU_INIT_ARGS,TPU_SLICE_BUILDER_HEARTBEAT_INTERVAL,FUSED_MOE_DECODE_KERNEL}"
 # Appended to LIBTPU_INIT_ARGS (rollout and trainer) by verl's run_qwen3_5_torchtitan.sh.
 export TPU_DVFS_P_STATE="${TPU_DVFS_P_STATE:-7}"
 export TPU_SLICE_BUILDER_HEARTBEAT_INTERVAL="${TPU_SLICE_BUILDER_HEARTBEAT_INTERVAL:-30m}"
@@ -192,6 +194,16 @@ export VERL_SANDBOX_LOOKAHEAD="${VERL_SANDBOX_LOOKAHEAD:-1}"
 export TPU_MOE_SKIP_PADDED_TOKENS="${TPU_MOE_SKIP_PADDED_TOKENS:-1}"
 export TPU_ENABLE_GDN_DYNAMIC_TILING="${TPU_ENABLE_GDN_DYNAMIC_TILING:-1}"
 export USE_MOE_FUSED_EP_KERNEL="${USE_MOE_FUSED_EP_KERNEL:-1}"
+# vllm-torchtpu fused MoE decode kernel: routed + shared experts in one EP kernel for decode steps, with the shared
+# expert's TP all-reduce folded in. Single 2x2x1 replica on the DeepSWE agentic trace (16 trajectories, 4096 batched
+# tokens, sync scheduling): 114.1 s -> 91.3 s (1.25x). Needs QUANTIZE_ON_LOAD_PREFIXES to include shared_expert; weight
+# sync installs the FP8 shared expert and the fused-kernel buffers directly (verl-hardware-plugin main). Set 0 to disable.
+export FUSED_MOE_DECODE_KERNEL="${FUSED_MOE_DECODE_KERNEL:-1}"
+# vLLM attention backend for the rollout. CUSTOM = vllm-torchtpu batched ragged paged attention (decode attention
+# 163 -> 111 us/layer, ~85% of HBM peak; with the fused kernel 91.3 s -> 89.0 s, 1.28x total at 16 and 1.29x at 32
+# trajectories per replica). Empty keeps vLLM's default (FLASH_ATTN, RPA v3). CUSTOM needs a KV block that is a multiple
+# of 128 tokens, so the hybrid GDN block resolves to 640 tokens instead of 544.
+export ROLLOUT_ATTENTION_BACKEND="${ROLLOUT_ATTENTION_BACKEND-CUSTOM}"
 export TPU_SYNC_VERIFY_PARITY="${TPU_SYNC_VERIFY_PARITY:-norm}"
 export TPU_SYNC_RELEASE_BUFFERS="${TPU_SYNC_RELEASE_BUFFERS:-True}"
 
@@ -237,6 +249,10 @@ EXTRA_397B_OVERRIDES=(
   "actor_rollout_ref.rollout.disable_log_stats=${VLLM_DISABLE_LOG_STATS}"
   "++actor_rollout_ref.rollout.custom.agent_framework.agent_runners.task.session_timeout_seconds=${AGENT_SESSION_TIMEOUT_SECONDS}"
 )
+EXTRA_397B_OVERRIDES+=("++ray_kwargs.ray_init.runtime_env.env_vars.FUSED_MOE_DECODE_KERNEL='${FUSED_MOE_DECODE_KERNEL}'")
+if [[ -n "${ROLLOUT_ATTENTION_BACKEND}" ]]; then
+  EXTRA_397B_OVERRIDES+=("++actor_rollout_ref.rollout.engine_kwargs.vllm.attention_backend=${ROLLOUT_ATTENTION_BACKEND}")
+fi
 if [[ -n "${VLLM_MAMBA_CACHE_MODE}" ]]; then
   EXTRA_397B_OVERRIDES+=("++actor_rollout_ref.rollout.engine_kwargs.vllm.mamba_cache_mode=${VLLM_MAMBA_CACHE_MODE}")
 fi
