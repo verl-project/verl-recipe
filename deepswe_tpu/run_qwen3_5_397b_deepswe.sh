@@ -10,14 +10,16 @@
 #     train step precompiled during warmup.
 #   - Rollout: 128 x 2x2x1 replicas (TP8/EP8) with on-load FP8 MoE quantization and dummy weight load, async scheduling,
 #     32768 batched tokens per vLLM step, mamba_cache_mode=align, DVFS p-state 7.
-#   - 64k context (8k prompt + 56k response), GRPO-LOO, bypass mode, constant LR 2e-6, wait off-policy
-#     (watermark_batches=4, max_outstanding_batches=5, max_off_policy_threshold=5; optional staggered initial dispatch),
-#     lookahead sandbox warming, agent sessions dispatched as Ray tasks (CONCURRENCY=4096, GATEWAY_COUNT=64).
+#   - 64k context (8k prompt + 56k response), GRPO-LOO, bypass mode, constant LR 2e-6, wait off-policy with 4 batches
+#     in flight (num_warmup_batches=4 on the validated pre-#8203 verl; watermark_batches=4 + max_outstanding_batches=5
+#     on verl with #8203), max_off_policy_threshold=5, optional staggered initial dispatch, lookahead sandbox warming,
+#     agent sessions dispatched as Ray tasks (CONCURRENCY=4096, GATEWAY_COUNT=64).
 # A run only needs the data, sandbox and logging variables (see README.md, "Qwen3.5-397B").
 #
 # Required companion changes (see README.md for the exact versions):
-#   - verl main >= 6cfea910 (#8203, StreamingDataloaderAsync with watermark_batches / max_outstanding_batches);
-#     verl#9039 (draft, staggered initial dispatch) is optional (cuts step 1 only, not required for 200 s steady-state).
+#   - verl at b0f92240 (validated). uni-agent, including #375, still imports verl modules that verl#8978 moved, so a
+#     verl with #8978 fails at import. The staggered initial dispatch (VERL_INITIAL_DISPATCH_*) only shortens step 1
+#     and is a no-op on a verl without it; verl#9039 (draft) adds it on top of #8203.
 #   - uni-agent with verl-project/uni-agent#375 (Ray SPREAD scheduling for ray_task runners at 4096 concurrency).
 #   - verl-hardware-plugin main >= 35d486347 (precompile_train_step #193, vLLM async scheduling fix #197) plus #200
 #     (forwards the VERL_TPU_EP_* knobs below).
@@ -178,7 +180,8 @@ export VLLM_ASYNC_SCHEDULING="${VLLM_ASYNC_SCHEDULING:-True}"
 export VLLM_MAMBA_CACHE_MODE="${VLLM_MAMBA_CACHE_MODE:-align}"
 export VLLM_DISABLE_LOG_STATS="${VLLM_DISABLE_LOG_STATS:-False}"
 # V1 separate_async in-flight session target and outstanding-group cap (verl#8203 StreamingDataloaderAsync).
-# NUM_WARMUP_BATCHES is kept as a fallback alias for pre-#8203 verl checkouts.
+# 4 batches in flight. Pre-#8203 verl (the validated b0f92240) reads NUM_WARMUP_BATCHES; verl with #8203
+# (StreamingDataloaderAsync) reads WATERMARK_BATCHES plus the MAX_OUTSTANDING_BATCHES cap passed below.
 export WATERMARK_BATCHES="${WATERMARK_BATCHES:-${NUM_WARMUP_BATCHES:-4}}"
 export MAX_OUTSTANDING_BATCHES="${MAX_OUTSTANDING_BATCHES:-5}"
 export NUM_WARMUP_BATCHES="${NUM_WARMUP_BATCHES:-${WATERMARK_BATCHES}}"
@@ -233,10 +236,14 @@ EXTRA_397B_OVERRIDES=(
   "trainer.logger=${TRAINER_LOGGER}"
   "trainer.rollout_data_dir=${ROLLOUT_DATA_DIR}"
   "trainer.balance_batch=True"
-  "++trainer.v1.separate_async.max_outstanding_batches=${MAX_OUTSTANDING_BATCHES}"
   "actor_rollout_ref.rollout.disable_log_stats=${VLLM_DISABLE_LOG_STATS}"
   "++actor_rollout_ref.rollout.custom.agent_framework.agent_runners.task.session_timeout_seconds=${AGENT_SESSION_TIMEOUT_SECONDS}"
 )
+# max_outstanding_batches exists only in verl with #8203; pass it only when the verl tree defines watermark_batches.
+_VERL_TREE="${VERL_ROOT:-$(cd "${SCRIPT_DIR}/../.." && pwd)}"
+if grep -qs "watermark_batches" "${_VERL_TREE}/verl/trainer/config/ppo_trainer.yaml"; then
+  EXTRA_397B_OVERRIDES+=("++trainer.v1.separate_async.max_outstanding_batches=${MAX_OUTSTANDING_BATCHES}")
+fi
 if [[ -n "${VLLM_MAMBA_CACHE_MODE}" ]]; then
   EXTRA_397B_OVERRIDES+=("++actor_rollout_ref.rollout.engine_kwargs.vllm.mamba_cache_mode=${VLLM_MAMBA_CACHE_MODE}")
 fi
