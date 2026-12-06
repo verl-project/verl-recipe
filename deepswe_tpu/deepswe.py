@@ -82,6 +82,14 @@ class _DeepSWESandboxLookaheadMixin:
 
         if os.getenv("VERL_SANDBOX_LOOKAHEAD", "1").strip().lower() in ("0", "false", "no"):
             return
+        if not callable(getattr(super(_DeepSWESandboxLookaheadMixin, self), "_next_train_batch", None)):
+            # verl#8978-era main fetches training batches in the StreamingDataloader actor, so the trainer has no
+            # ``_next_train_batch`` to wrap; warming one batch ahead needs a dataloader-side hook there.
+            logger.warning(
+                "VERL_SANDBOX_LOOKAHEAD: this verl's trainer has no _next_train_batch (batches come from the "
+                "StreamingDataloader actor); sandbox lookahead is disabled for this run."
+            )
+            return
 
         path = self._resolve_task_config_path()
         self._task_config_resolver = TaskConfigResolver.from_file(path) if path else TaskConfigResolver()
