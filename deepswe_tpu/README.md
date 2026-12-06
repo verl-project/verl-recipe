@@ -204,6 +204,13 @@ git clone https://github.com/verl-project/verl.git
 git clone https://github.com/verl-project/verl-hardware-plugin.git
 git clone https://github.com/verl-project/uni-agent.git
 git clone https://github.com/verl-project/verl-recipe.git
+# Pin the refs in verl-recipe/deepswe_tpu/REQUIRED_VERL.txt (the 35B graph-trainer defaults need the
+# plugin and uni-agent PRs listed in section 8).
+req() { grep -E "^$1=" verl-recipe/deepswe_tpu/REQUIRED_VERL.txt | cut -d= -f2-; }
+VERL_COMMIT=$(req VERL_COMMIT); TPU_PLUGIN_COMMIT=$(req TPU_PLUGIN_COMMIT); UNI_AGENT_COMMIT=$(req UNI_AGENT_COMMIT)
+git -C verl checkout "${VERL_COMMIT}"
+git -C verl-hardware-plugin fetch origin pull/222/head && git -C verl-hardware-plugin checkout "${TPU_PLUGIN_COMMIT}"
+git -C uni-agent fetch origin pull/371/head && git -C uni-agent checkout "${UNI_AGENT_COMMIT}"
 mkdir -p verl/recipe && cp -r verl-recipe/deepswe_tpu verl/recipe/deepswe_tpu
 
 # 2. Download R2E-Gym, build non-overlapping train (700) and eval (100) Parquet splits, and upload to GCS
@@ -278,6 +285,7 @@ The 35B defaults (`USE_GRAPH_TRAINER_OPT=True`) pass TorchTitan kernel and graph
 | TorchTitan | branch [`jialeic/qwen35-stack-integration`](https://github.com/google-pytorch/torchtitan/tree/jialeic/qwen35-stack-integration) of `google-pytorch/torchtitan`: the union of `#273`, `#281`, `#282`, `#283` (graph trainer, Splash knobs, MoE dispatch, grouped-matmul / LCE knobs) and `#289` (Pallas conv1d in the fused GatedDeltaNet), on top of `#272` (merged). Install it as the image's `/torchtitan` (it is on `PYTHONPATH` in the suggested command below). |
 | `verl-hardware-plugin` | `verl-project/verl-hardware-plugin#222` (branch `jialeic/tpu-tokamax-fused-gdn`, `TPU_PLUGIN_COMMIT` in [`REQUIRED_VERL.txt`](./REQUIRED_VERL.txt)): reads `splash_attention`, `moe_*`, `lce_fwd_block_sizes` and `gdn_fused_chunk_size`. |
 | `verl` | `VERL_COMMIT` in [`REQUIRED_VERL.txt`](./REQUIRED_VERL.txt) (or later `main`), for `examples/tpu/grpo/run_qwen3_5_torchtitan.sh`. |
+| `uni-agent` | `verl-project/uni-agent#371` (`UNI_AGENT_COMMIT` in [`REQUIRED_VERL.txt`](./REQUIRED_VERL.txt)) until it is merged: `verl` `main` includes `verl-project/verl#8978`, which moved `verl.utils.tensordict_utils`, `import_utils`, `tracking`, `rollout_trace` and other modules; `uni-agent` `main` still imports the old paths and fails at startup with this `verl`. `verl-hardware-plugin#222` also needs a `verl` with `#8978` (it is based on `verl-hardware-plugin#210`), so pinning an older `verl` is not an option. |
 
 With an older TorchTitan or plugin the run fails at startup (unknown `engine_kwargs.tpu` key, missing override, or `SplashAttention` without `knobs=`) rather than silently dropping a knob. To run without these PRs, set `USE_GRAPH_TRAINER_OPT=False` (eager trainer, none of the keys above). Optional knobs:
 

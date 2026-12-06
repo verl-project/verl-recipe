@@ -7,6 +7,9 @@ PIP_INSTALL=pip install verl@git+https://github.com/verl-project/verl.git@acaee2
 TPU_PLUGIN_COMMIT=601fba4fd6244931399838579aead92d3123e65b
 TORCHTITAN_REPO=https://github.com/google-pytorch/torchtitan.git
 TORCHTITAN_REF=jialeic/qwen35-stack-integration
-TORCHTITAN_COMMIT=7594efd74d64af9fd76a565e0f2da73a953a4986
+TORCHTITAN_COMMIT=0addf877d976db5ad7cbf32aabe80720f6281396
+UNI_AGENT_REPO=https://github.com/verl-project/uni-agent.git
+UNI_AGENT_REF=refs/pull/371/head
+UNI_AGENT_COMMIT=7059e150a3645813d8d3f931c66b0916a3a60dbd
 RECIPE_FOLDER=deepswe_tpu
-NOTES=Requires verl main (VERL_COMMIT), verl-hardware-plugin with verl-project/verl-hardware-plugin#222 (TPU_PLUGIN_COMMIT, the PR head), TorchTitan from google-pytorch/torchtitan TORCHTITAN_REF (TORCHTITAN_COMMIT: the union of #273/#281/#282/#283/#289 on top of #272) for the 35B USE_GRAPH_TRAINER_OPT=True defaults, and uni-agent with GKEAgentSandbox / R2E-Gym support. Supports ADV_ESTIMATOR=rloo or grpo_loo, BYPASS_MODE=False (decoupled PPO) or True (bypass mode), and token TIS + seq_mean_k1,seq_mean_k2 rollout correction.
+NOTES=Requires verl main (VERL_COMMIT), verl-hardware-plugin with verl-project/verl-hardware-plugin#222 (TPU_PLUGIN_COMMIT, the PR head), TorchTitan from google-pytorch/torchtitan TORCHTITAN_REF (TORCHTITAN_COMMIT: the union of #273/#281/#282/#283/#289 on top of #272) for the 35B USE_GRAPH_TRAINER_OPT=True defaults, and uni-agent with GKEAgentSandbox / R2E-Gym support that imports the post-verl#8978 module layout (UNI_AGENT_COMMIT: verl-project/uni-agent#371 until it is merged). Supports ADV_ESTIMATOR=rloo or grpo_loo, BYPASS_MODE=False (decoupled PPO) or True (bypass mode), and token TIS + seq_mean_k1,seq_mean_k2 rollout correction.
