@@ -2,15 +2,15 @@
 # DeepSWE | Qwen3.5-397B-A17B | R2E-Gym + ReAct (uni-agent) | TorchTitan trainer + FP8 vLLM rollout | TPU v7x
 #
 # Defaults are the best configuration validated end to end on TPU v7x (640 chips: a 128-chip trainer + 128 x 2x2x1
-# rollout replicas). The Dec 4 60-step run (mean step time 200.4 s, 80.0% peak val70 pass@1) plus three rollout-side
-# changes that cut the mean step time of its first 10 steps from 226 s to 150 s at the same reward: FP8 shared expert
-# on load, stateful_shell command_timeout 60 s and the weight-sync parity check off.
+# rollout replicas). The Dec 4 60-step run (mean step time 200.4 s, 80.0% peak val70 pass@1) plus two quality-neutral
+# rollout-side changes: stateful_shell command_timeout 60 s (reference agent value) and the weight-sync parity check
+# off. FP8 on load covers the routed experts only; see QUANTIZE_ON_LOAD_PREFIXES below for why not the shared expert.
 #   - Trainer: graph_trainer, TP=1, CP=2 Ulysses, DP_shard=128, EP=8 Ring-of-Experts with chunked no-drop overflow
 #     (capacity factor 3.0, 2 token chunks) plus window routing / fused W13 gather, per-rank FFD packing into
 #     65536-token rows balanced across ranks by verl's trainer.balance_batch, Gated DeltaNet CP all_to_all, bf16 params
 #     + fp32 masters + host AdamW, bf16 gradient reduce-scatter, forward parameter-gather prefetch and deferred-RS pins,
 #     train step precompiled during warmup.
-#   - Rollout: 128 x 2x2x1 replicas (TP8/EP8) with on-load FP8 quantization of the routed and shared experts and dummy
+#   - Rollout: 128 x 2x2x1 replicas (TP8/EP8) with on-load FP8 quantization of the routed experts and dummy
 #     weight load, async scheduling, 32768 batched tokens per vLLM step, mamba_cache_mode=align, DVFS p-state 7.
 #   - 64k context (8k prompt + 56k response), GRPO-LOO, bypass mode, constant LR 2e-6, wait off-policy with 4 batches
 #     in flight (num_warmup_batches=4 on the validated pre-#8203 verl; watermark_batches=4 + max_outstanding_batches=5
@@ -134,12 +134,14 @@ export N_CHIPS_ROLLOUT="${N_CHIPS_ROLLOUT:-8}"
 export ROLLOUT_TENSOR_PARALLEL_SIZE="${ROLLOUT_TENSOR_PARALLEL_SIZE:-8}"
 export ROLLOUT_EXPERT_PARALLEL_SIZE="${ROLLOUT_EXPERT_PARALLEL_SIZE:-8}"
 export ROLLOUT_LOAD_FORMAT="${ROLLOUT_LOAD_FORMAT:-dummy}"
-# FP8 on load for the routed experts and the shared expert (vllm-torchtpu c241a7d3 or later; the shared expert needs
-# verl-hardware-plugin#201 in the tpu-sync direct install). Quantizing the shared expert too cut the rollout-bound
-# step time by about 25% at the same reward (10-step A/B on 640 chips). Keep FUSED_MOE_DECODE_KERNEL off and the
-# default (flash) attention backend: with the EP8 direct install, the fused shared+routed decode kernel produced
-# one-turn zero-reward episodes and attention_backend=CUSTOM stalled rollouts for minutes in the same A/B.
-export QUANTIZE_ON_LOAD_PREFIXES="${QUANTIZE_ON_LOAD_PREFIXES:-experts,shared_expert}"
+# FP8 on load for the routed experts only (vllm-torchtpu c241a7d3 or later). Adding `shared_expert` (needs
+# verl-hardware-plugin#201) is faster (rollout-bound step time about -25% in a 10-step A/B on 640 chips) but raises the
+# rollout-vs-trainer mismatch: actor/rollout_corr/kl 0.0022 -> 0.0030 at the start, and it keeps growing over training
+# (0.0084 by steps 71-78 of a 78-step run, while the experts-only run stays flat at ~0.0022 through 60 steps), so it is
+# not the default. Keep FUSED_MOE_DECODE_KERNEL off and the default (flash) attention backend: with the EP8 direct
+# install the fused shared+routed decode kernel produced one-turn zero-reward episodes (it co-arms with the fused EP
+# kernel and drops the shared expert), and attention_backend=CUSTOM stalled rollouts for minutes.
+export QUANTIZE_ON_LOAD_PREFIXES="${QUANTIZE_ON_LOAD_PREFIXES:-experts}"
 # vllm-torchtpu quantizes the experts to FP8 at load time in fp32 chunks of this many bytes (its default is 1 GiB).
 # On a one-host 2x2x1 replica that default leaves almost no HBM headroom at startup, so use 256 MiB chunks.
 export TPU_MOE_REQUANT_CHUNK_BYTES="${TPU_MOE_REQUANT_CHUNK_BYTES:-268435456}"
