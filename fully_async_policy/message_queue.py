@@ -34,7 +34,12 @@ class MessageQueue:
         if max_queue_size is None:
             raise ValueError(f"max_queue_size cannot be None, got: {max_queue_size}")
         self.max_queue_size = int(max_queue_size)
+        options = config.get("async_training", {}) if config is not None else {}
+        self.filter_enabled = any(
+            options.get(key) is not None for key in ("pass_rate_range", "normalized_reward_range")
+        )
         self.queue = deque(maxlen=self.max_queue_size)
+        self.producer_finished = False
 
         self.val_queue = deque()
 
@@ -60,9 +65,16 @@ class MessageQueue:
             sample: Sample data
 
         Returns:
-            bool: Whether the sample was successfully put into the queue
+            bool: False if this write evicted an older item. The new item was enqueued in either case.
         """
         async with self._lock:
+            if self.filter_enabled and sample is None:
+                # Signal EOF out of band so a full queue can deliver its last group.
+                self.producer_finished = True
+                self._consumer_condition.notify_all()
+                return True
+            if self.filter_enabled and self.producer_finished:
+                raise RuntimeError("Cannot publish samples after EOF")
             # If queue is full, remove the oldest sample (rarely happens)
             is_drop = False
             if len(self.queue) >= self.max_queue_size:
@@ -90,12 +102,14 @@ class MessageQueue:
             Any: Single sample data or None if queue is closed
         """
         async with self._lock:
-            while len(self.queue) == 0 and self.running:
+            while len(self.queue) == 0 and self.running and not self.producer_finished:
                 await self._consumer_condition.wait()
 
             # If queue is closed and empty, return None
-            if not self.running and len(self.queue) == 0:
+            if not self.running and not self.queue and not self.filter_enabled:
                 return None
+            if not self.queue:
+                return None, 0
 
             # Get one sample
             data = self.queue.popleft()
