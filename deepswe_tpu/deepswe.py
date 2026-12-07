@@ -35,7 +35,7 @@ from verl.trainer.ppo.core_algos import ADV_ESTIMATOR_REGISTRY, register_adv_est
 from verl.trainer.ppo.v1.trainer_base import TRAINER_REGISTRY, PPOTrainer
 from verl.trainer.ppo.v1.trainer_separate_async import PPOTrainerSeparateAsync
 from verl.trainer.ppo.v1.trainer_sync import PPOTrainerSync
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 
 from .sandbox_lookahead import LookaheadBatches, PoolKey, WarmPools, sandbox_requests
 
@@ -81,6 +81,14 @@ class _DeepSWESandboxLookaheadMixin:
         self._sandbox_lookahead_initialized = True
 
         if os.getenv("VERL_SANDBOX_LOOKAHEAD", "1").strip().lower() in ("0", "false", "no"):
+            return
+        if not callable(getattr(super(_DeepSWESandboxLookaheadMixin, self), "_next_train_batch", None)):
+            # verl#8978-era main fetches training batches in the StreamingDataloader actor, so the trainer has no
+            # ``_next_train_batch`` to wrap; warming one batch ahead needs a dataloader-side hook there.
+            logger.warning(
+                "VERL_SANDBOX_LOOKAHEAD: this verl's trainer has no _next_train_batch (batches come from the "
+                "StreamingDataloader actor); sandbox lookahead is disabled for this run."
+            )
             return
 
         path = self._resolve_task_config_path()
