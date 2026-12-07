@@ -96,6 +96,11 @@ export TRAINER_EXTRA_LIBTPU_INIT_ARGS="${TRAINER_EXTRA_LIBTPU_INIT_ARGS---xla_tp
 export VERL_TPU_ASYNC_MB_ENQUEUE="${VERL_TPU_ASYNC_MB_ENQUEUE:-1}"
 # Gated DeltaNet CP: all_to_all (head relayout) instead of allgather+reducescatter; all_to_all takes no reduce dtype.
 export CP_GDN_STRATEGY="${CP_GDN_STRATEGY:-all_to_all}"
+# Chunk size of the Tokamax fused Gated DeltaNet kernel on the config-based TorchTitan stack without #244, where
+# run_qwen3_5_35b_deepswe.sh passes it as engine_kwargs.tpu.gdn_fused_chunk_size (verl-hardware-plugin#222; the 35B
+# default is 128). 64 is about 3 s per step faster than 128 on the 128-chip 397B trainer at the same peak HBM. The
+# MaxText-GDN path of the #244 tree (TT_USE_MAXTEXT_GDN) does not read it.
+export GDN_FUSED_CHUNK_SIZE="${GDN_FUSED_CHUNK_SIZE-64}"
 # Tokamax splash tiles for CP=2 (google-pytorch/torchtitan#232). TT_TOKAMAX_STACKED_Q must be 8 at CP=4, 4 at CP=8.
 export TT_TOKAMAX_STACKED_Q="${TT_TOKAMAX_STACKED_Q:-16}"
 export TT_SPLASH_BLOCK_Q="${TT_SPLASH_BLOCK_Q:-128}"
@@ -118,7 +123,9 @@ export VERL_TPU_BIN_SLOT_LEN="${VERL_TPU_BIN_SLOT_LEN:-65536}"
 export USE_ROE_GRAPH_OPTS="${USE_ROE_GRAPH_OPTS:-True}"
 # graph_split SparseCore pin options (forward_prefetch_pin_fraction, backward_pin_deferred_rs_*). These exist on the
 # validated torchtitan branch (pre-merge #243) but were dropped from #243 before it merged, so set
-# USE_GRAPH_SPLIT_PIN_OPTS=False on torchtitan main (the options would fail validation there).
+# USE_GRAPH_SPLIT_PIN_OPTS=False on torchtitan main (the options would fail validation there). Forward-prefetch pin
+# fraction 0.5: on the stack without #244 it is about 4.3 s per step faster than 0.4 on the same 128-chip trainer
+# (0.3 is about 8.6 s slower); the deferred-RS pins keep fraction 0.75 (0.5 and 0.9 are slower) and 150 MB.
 export USE_GRAPH_SPLIT_PIN_OPTS="${USE_GRAPH_SPLIT_PIN_OPTS:-True}"
 export VERL_TPU_EP_ROE_WINDOW_ROUTING="${VERL_TPU_EP_ROE_WINDOW_ROUTING:-1}"
 export VERL_TPU_EP_ROE_SAVE_ROUTING_METADATA="${VERL_TPU_EP_ROE_SAVE_ROUTING_METADATA:-1}"
@@ -281,7 +288,7 @@ if [[ "${USE_ROE_GRAPH_OPTS,,}" == "true" ]]; then
   )
   if [[ "${USE_GRAPH_SPLIT_PIN_OPTS,,}" == "true" ]]; then
     EXTRA_397B_OVERRIDES+=(
-      "++${_GS}.forward_prefetch_pin_fraction=0.4"
+      "++${_GS}.forward_prefetch_pin_fraction=0.5"
       "++${_GS}.backward_pin_deferred_rs_fraction=0.75"
       "++${_GS}.backward_pin_deferred_rs_max_bytes=150000000"
     )
