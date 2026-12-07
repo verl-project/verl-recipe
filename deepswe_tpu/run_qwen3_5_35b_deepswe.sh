@@ -73,6 +73,7 @@ export PPO_MINI_BATCH_SIZE="${PPO_MINI_BATCH_SIZE:-${TRAIN_BATCH_SIZE}}"
 export ROLLOUT_N="${ROLLOUT_N:-16}"
 export LEARNING_RATE="${LEARNING_RATE:-1e-6}"
 export LR_WARMUP_STEPS="${LR_WARMUP_STEPS:-0}"
+export CLIP_GRAD="${CLIP_GRAD:-0.125}"
 export TOTAL_TRAINING_STEPS="${TOTAL_TRAINING_STEPS:-100}"
 export VAL_BATCH_SIZE="${VAL_BATCH_SIZE:-64}"
 export VAL_MAX_SAMPLES="${VAL_MAX_SAMPLES:-100}"
@@ -265,9 +266,13 @@ if [[ -n "${GDN_ROW_SLOT_LEN}" ]]; then
 fi
 if [[ "${USE_GRAPH_TRAINER_OPT,,}" == "true" ]]; then
   export MIXED_PRECISION_REDUCE="${MIXED_PRECISION_REDUCE:-bfloat16}"
+  # Gated DeltaNet CP strategy: allgather_reducescatter (with CP_GDN_REDUCE_DTYPE) or all_to_all, which rejects a
+  # reduce dtype, so none is passed for it.
+  export CP_GDN_STRATEGY="${CP_GDN_STRATEGY:-allgather_reducescatter}"
   export CP_GDN_REDUCE_DTYPE="${CP_GDN_REDUCE_DTYPE:-bfloat16}"
   export OPTIMIZER_COMPILE="${OPTIMIZER_COMPILE:-separate_graph}"
   export SAVE_LAST_N_GDN="${SAVE_LAST_N_GDN:-3}"
+  export GRAPH_TRAINER_SAVE_REGIONS="${GRAPH_TRAINER_SAVE_REGIONS:-['moe.routing','attention.inner_attention']}"
   export TT_SPLASH_USE_TOKAMAX="${TT_SPLASH_USE_TOKAMAX:-1}"
   export TT_TOKAMAX_STACKED_Q="${TT_TOKAMAX_STACKED_Q:-4}"
   export TT_TOKAMAX_FWD_EXP_SCHED="${TT_TOKAMAX_FWD_EXP_SCHED:-1}"
@@ -298,17 +303,19 @@ if [[ "${USE_GRAPH_TRAINER_OPT,,}" == "true" ]]; then
   export TT_LCE_FWD_BLOCKS="${TT_LCE_FWD_BLOCKS:-1024,2048,2560}"
   export VERL_TPU_BIN_SLOT_LEN="${VERL_TPU_BIN_SLOT_LEN:-65536}"
   export VERL_TPU_ASYNC_MB_ENQUEUE="${VERL_TPU_ASYNC_MB_ENQUEUE:-1}"
+  # NOTE: 1 takes the compiled on-device optimizer step, which bypasses fp32 masters and CPU optimizer offload (AdamW
+  # on the params' dtype with moments in that dtype). This 35B recipe keeps fp32 params (PARAM_DTYPE=float32), so the
+  # step stays fp32 here; recipes with bf16 params + FP32_MASTER (397B) must set 0.
   export VERL_TPU_COMPILED_OPT_STEP="${VERL_TPU_COMPILED_OPT_STEP:-1}"
   export VERL_TPU_CPU_OPT_THREADS="${VERL_TPU_CPU_OPT_THREADS:-24}"
   OPTIMIZATION_OVERRIDES+=(
     "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.model_kernels=all"
     "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.trainer_mode=graph_trainer"
     "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.mixed_precision_reduce=${MIXED_PRECISION_REDUCE}"
-    "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.context_parallel_gdn_strategy=allgather_reducescatter"
-    "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.context_parallel_gdn_reduce_dtype=${CP_GDN_REDUCE_DTYPE}"
+    "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.context_parallel_gdn_strategy=${CP_GDN_STRATEGY}"
     "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.kda_document_budget=32"
     "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.graph_trainer.memory_policy=tpu_selective"
-    "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.graph_trainer.save_regions=['moe.routing','attention.inner_attention']"
+    "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.graph_trainer.save_regions=${GRAPH_TRAINER_SAVE_REGIONS}"
     "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.graph_trainer.save_last_n_layers.gated_delta=${SAVE_LAST_N_GDN}"
     "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.graph_trainer.optimizer_compile=${OPTIMIZER_COMPILE}"
     "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.graph_trainer.compile_grad_norm=True"
@@ -351,6 +358,11 @@ if [[ "${USE_GRAPH_TRAINER_OPT,,}" == "true" ]]; then
     "++ray_kwargs.ray_init.runtime_env.env_vars.VERL_TPU_COMPILED_OPT_STEP='${VERL_TPU_COMPILED_OPT_STEP}'"
     "++ray_kwargs.ray_init.runtime_env.env_vars.VERL_TPU_CPU_OPT_THREADS='${VERL_TPU_CPU_OPT_THREADS}'"
   )
+  if [[ "${CP_GDN_STRATEGY}" != "all_to_all" ]]; then
+    OPTIMIZATION_OVERRIDES+=(
+      "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.context_parallel_gdn_reduce_dtype=${CP_GDN_REDUCE_DTYPE}"
+    )
+  fi
 fi
 
 MODE_OVERRIDES=(
@@ -381,7 +393,7 @@ exec bash "${VERL_ROOT}/examples/tpu/grpo/run_qwen3_5_torchtitan.sh" \
     actor_rollout_ref.actor.loss_agg_mode=token-mean \
     actor_rollout_ref.actor.entropy_coeff=0 \
     actor_rollout_ref.actor.optim.weight_decay=0.0 \
-    actor_rollout_ref.actor.optim.clip_grad=0.125 \
+    actor_rollout_ref.actor.optim.clip_grad="${CLIP_GRAD}" \
     "actor_rollout_ref.actor.optim.betas=[0.9,0.999]" \
     actor_rollout_ref.actor.optim.min_lr_factor=1.0 \
     actor_rollout_ref.actor.ppo_max_token_len_per_gpu="${MAX_TOKEN_LEN_PER_DEVICE}" \
