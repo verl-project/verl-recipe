@@ -1,6 +1,8 @@
 # Recipe: Fully Async Policy Trainer
 
-依赖固定为 [verl v0.9.1](https://github.com/verl-project/verl/commit/1876b06d0a3e4e71e06230be10af14492ca8a75b)，见 [REQUIRED_VERL.txt](REQUIRED_VERL.txt)。使用该版本中的 V0 trainer，并将本 recipe 仓库放在 verl checkout 的 `recipe/` 目录下运行。
+Qwen3-30B-A3B 的 Ascend FSDP 脚本使用 verl 主线的 V1 `separate_async`，配置已按 [`1b0ab73`](https://github.com/verl-project/verl/commit/1b0ab73ba733ecd8f567b4c6bf326f4fa499ab99) 核对。在已安装该版本 NPU 依赖的环境中，设置 `MODEL_PATH`、`TRAIN_FILE` 和 `TEST_FILE`，从 verl 根目录执行 `bash recipe/fully_async_policy/shell/dapo_30b_a3b_math_fsdp_npu.sh`。追加 `--cfg job --resolve` 可查看生效配置。
+
+使用 V0 trainer 的脚本依赖 [verl v0.9.1](https://github.com/verl-project/verl/commit/1876b06d0a3e4e71e06230be10af14492ca8a75b)，见 [REQUIRED_VERL.txt](REQUIRED_VERL.txt)。将本 recipe 仓库放在该版本 verl 的 `recipe/` 目录下运行。
 
 完整的仓库检出、环境安装和启动步骤见 [Required verl version](README.md#required-verl-version)。
 

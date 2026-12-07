@@ -68,7 +68,7 @@ fsdp_size=-1
 
 
 # V1 separate_async resumes partial rollouts and streams one PPO mini-batch at a time.
-# Queue 24 extra prompts (0.75 of a batch) ahead of the first 32-prompt training step.
+# Queue 0.8 of a training batch as warmup before the first training step.
 python3 -m verl.trainer.main_ppo \
     trainer.v1.trainer_mode=separate_async \
     trainer.v1.separate_async.parameter_sync_step=${trigger_parameter_sync_step} \
