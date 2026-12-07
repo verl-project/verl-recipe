@@ -290,7 +290,6 @@ if [[ "${USE_GRAPH_TRAINER_OPT,,}" == "true" ]]; then
   export SPLASH_BLOCK_Q_DKV="${SPLASH_BLOCK_Q_DKV:-2048}"
   export SPLASH_BLOCK_KV_DKV="${SPLASH_BLOCK_KV_DKV:-2048}"
   export SPLASH_MAX_BLOCK="${SPLASH_MAX_BLOCK:-2048}"
-  export SPLASH_FUSED_BWD_MAX_GIB="${SPLASH_FUSED_BWD_MAX_GIB:-18.0}"
   # Graph trainer (TpuGraphTrainerCompileConfig, #273), MoE overrides (#282/#283), LCE forward tiles (#283).
   export FOREACH_GRAD_ACCUM="${FOREACH_GRAD_ACCUM:-True}"
   export EXPERT_AG_UNDER_GDN="${EXPERT_AG_UNDER_GDN:-True}"
@@ -335,7 +334,6 @@ if [[ "${USE_GRAPH_TRAINER_OPT,,}" == "true" ]]; then
     "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.splash_attention.sa_block_q_dkv_override=${SPLASH_BLOCK_Q_DKV}"
     "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.splash_attention.sa_block_kv_dkv_override=${SPLASH_BLOCK_KV_DKV}"
     "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.splash_attention.sa_max_block=${SPLASH_MAX_BLOCK}"
-    "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.splash_attention.sa_fused_bwd_max_gib=${SPLASH_FUSED_BWD_MAX_GIB}"
     "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.graph_trainer.foreach_grad_accum=${FOREACH_GRAD_ACCUM}"
     "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.graph_trainer.graph_split.expert_all_gathers_under_gdn=${EXPERT_AG_UNDER_GDN}"
     "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.moe_router_vpu_gather_bwd=${MOE_ROUTER_VPU_GATHER_BWD}"
