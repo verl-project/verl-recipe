@@ -35,7 +35,11 @@ from verl.trainer.ppo.core_algos import ADV_ESTIMATOR_REGISTRY, register_adv_est
 from verl.trainer.ppo.v1.trainer_base import TRAINER_REGISTRY, PPOTrainer
 from verl.trainer.ppo.v1.trainer_separate_async import PPOTrainerSeparateAsync
 from verl.trainer.ppo.v1.trainer_sync import PPOTrainerSync
-from verl.utils import tensordict_utils as tu
+
+try:
+    from verl.utils.tensor import tensordict_utils as tu
+except ImportError:
+    from verl.utils import tensordict_utils as tu
 
 from .sandbox_lookahead import LookaheadBatches, PoolKey, WarmPools, sandbox_requests
 
@@ -95,9 +99,15 @@ class _DeepSWESandboxLookaheadMixin:
             sandbox_requests(self.val_dataset, self._task_config_resolver, per_sample=eval_replicas) or None
         )
         self._warm_pools = WarmPools(GKEAgentSandbox.prewarm, GKEAgentSandbox.unwarm)
-        self._lookahead_batches = LookaheadBatches(
-            self._raw_next_train_batch, self._train_sandbox_requests, self._warm_pools
-        )
+        if hasattr(PPOTrainer, "_next_train_batch"):
+            self._lookahead_batches = LookaheadBatches(
+                self._raw_next_train_batch, self._train_sandbox_requests, self._warm_pools
+            )
+        else:
+            logger.info(
+                "PPOTrainer._next_train_batch unavailable (streaming dataloader active); "
+                "skipping train-batch sandbox lookahead (eval sandbox pre-warming stays enabled)."
+            )
 
     def _prime_sandbox_lookahead(self: PPOTrainer) -> None:
         self._init_sandbox_lookahead()
