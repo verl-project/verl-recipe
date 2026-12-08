@@ -14,6 +14,7 @@
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -50,6 +51,7 @@ def tool(monkeypatch):
         ((1000, 1000), [250, 250, 750, 750], (250, 250, 750, 750)),
         ((2000, 1200), [0, 0, 1000, 1000], (0, 0, 2000, 1200)),
         ((400, 200), [-100, -200, 1200, 1100], (0, 0, 400, 200)),
+        pytest.param((400, 200), [-(10**399), 250, 10**399, 750], (0, 50, 400, 150), id="400-digit-integers"),
         ((500, 300), [125.5, 125.5, 875.5, 875.5], (62.75, 37.65, 437.75, 262.65)),
     ],
 )
@@ -130,6 +132,7 @@ async def test_crop_uses_dimensions_after_real_image_loading(tool, monkeypatch, 
 
 @pytest.mark.parametrize("relative", [False, True])
 def test_launcher_selects_config_without_starting_training(tmp_path, relative):
+    shutil.copytree(RECIPE / "configs", tmp_path / "recipe/deepeyes/configs")
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     capture = tmp_path / "arguments.json"
@@ -153,6 +156,7 @@ def test_launcher_selects_config_without_starting_training(tmp_path, relative):
     )
     args = json.loads(capture.read_text())
     assert f"actor_rollout_ref.rollout.multi_turn.tool_config_path={selected}" in args
+    assert (tmp_path / selected).is_file()
 
 
 @pytest.mark.asyncio
