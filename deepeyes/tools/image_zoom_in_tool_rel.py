@@ -25,9 +25,12 @@ class ImageZoomInToolRelative(ImageZoomInTool):
     def _maybe_resize_bbox(self, bbox_2d: list[float], image_width: int, image_height: int) -> list[float] | None:
         if not isinstance(bbox_2d, (list, tuple)) or len(bbox_2d) != 4:
             raise ValueError("bbox_2d must contain four numbers")
-        if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in bbox_2d):
+        if any(
+            isinstance(v, bool) or not isinstance(v, (int, float)) or (isinstance(v, float) and not math.isfinite(v))
+            for v in bbox_2d
+        ):
             raise ValueError("bbox_2d must contain four finite numbers")
-        x1, y1, x2, y2 = [max(0.0, min(1000.0, float(v))) for v in bbox_2d]
+        x1, y1, x2, y2 = [float(max(0, min(1000, v))) for v in bbox_2d]
         pixel_bbox = [
             x1 * image_width / 1000,
             y1 * image_height / 1000,
