@@ -19,14 +19,14 @@ from __future__ import annotations
 import copy
 import inspect
 import os
-from collections.abc import Callable
-from contextlib import nullcontext
+import types
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from functools import wraps
 from typing import TYPE_CHECKING, Any, TypeVar
 
 import torch
-from megatron.core.transformer.attention import SelfAttention
 from megatron.core.transformer.spec_utils import ModuleSpec, get_module
 from megatron.core.utils import get_model_config
 from torch import Tensor
@@ -36,9 +36,15 @@ from verl.utils.megatron_utils import unwrap_model
 from verl.utils.metric import AggregationType, Metric
 from verl_tpr.attention import TPRSelfAttention
 
-from .executor import SegmentExecutor, prepare_replay_model, validate_replay_plan
+from .executor import (
+    SegmentExecutor,
+    prepare_replay_model,
+    resolve_text_decoder_root,
+    validate_replay_plan,
+)
 from .ring import aggregate_cp_loss, resolve_engine_cp_runtime
 from .ring_layout import make_cp1_sp_sequence_shard
+from .state_strategies import is_wrapper_module, registered_state_type_names, wrapper_for_module
 from .tree import ForestExecutionPlan, TreeExecutionPlan, assert_tp_plan_agreement, digest_forest_plan
 
 if TYPE_CHECKING:
@@ -165,7 +171,135 @@ def install_tpr_module_spec(provider: Any, *, bridge: Any | None = None) -> None
             )
         install_tpr_vanilla_mbridge_spec(bridge)
         return
+    if install_tpr_hybrid_spec(provider):
+        # Hybrid ``provide()`` ignores ``transformer_layer_spec``, so installing
+        # the attribute wrapper here would only create dead code.
+        return
     provider.transformer_layer_spec = make_tpr_module_spec_provider(provider.transformer_layer_spec)
+
+
+_HYBRID_SPEC_HELPER = "_patch_standard_attention_specs"
+
+
+def install_tpr_hybrid_spec(provider: Any) -> bool:
+    """Install the TPR spec on this provider instance's in-body spec build.
+
+    Hybrid providers such as Qwen3.5 construct ``TransformerBlockSubmodules``
+    inside ``provide()`` and never read ``provider.transformer_layer_spec``.
+    They call a module-level ``_patch_standard_attention_specs`` helper after
+    building the block, so the helper is chained to the TPR replacement for the
+    duration of one ``provide()`` call and restored afterwards.  The TPR
+    replacement runs after the provider retags its full-attention layers, so
+    each retagged class is replaced by the wrapper it declares.
+
+    The helper is resolved through each ``provide`` function's ``__globals__``,
+    which is the namespace the function body actually uses.  A provider without
+    the helper, such as a dense provider, is left untouched.
+
+    Args:
+        provider: Megatron-Bridge model provider, or any other object.
+
+    Returns:
+        ``True`` when the provider has a hybrid spec build and its ``provide``
+        was wrapped; ``False`` when the caller should use the
+        ``transformer_layer_spec`` path instead.
+
+    Raises:
+        TypeError: If the helper cannot accept ``(block_spec, attention_cls)``.
+            The actual signature is reported at install time.
+    """
+
+    if getattr(provider.provide, "_tpr_hybrid_provide", False):
+        return True
+    namespaces = _hybrid_spec_namespaces(type(provider))
+    if not namespaces:
+        return False
+    for namespace in namespaces:
+        _check_hybrid_helper_signature(namespace[_HYBRID_SPEC_HELPER])
+
+    def tpr_provide(self: Any, *args: Any, **kwargs: Any) -> Any:
+        with _tpr_hybrid_helper(namespaces) as calls:
+            model = type(self).provide(self, *args, **kwargs)
+        if not calls:
+            raise RuntimeError(
+                f"{type(self).__qualname__}.provide() did not call {_HYBRID_SPEC_HELPER}; "
+                "the TPR hybrid spec was not applied (check REQUIRED_BRIDGE.txt)"
+            )
+        return model
+
+    tpr_provide._tpr_hybrid_provide = True
+    provider.provide = types.MethodType(tpr_provide, provider)
+    return True
+
+
+def _hybrid_spec_namespaces(provider_cls: type) -> list[dict[str, Any]]:
+    """Globals of every ``provide`` in the MRO that resolves the hybrid helper."""
+
+    namespaces: list[dict[str, Any]] = []
+    for cls in provider_cls.__mro__:
+        provide = cls.__dict__.get("provide")
+        if not callable(provide):
+            continue
+        namespace = getattr(inspect.unwrap(provide), "__globals__", None)
+        if (
+            namespace is not None
+            and callable(namespace.get(_HYBRID_SPEC_HELPER))
+            and all(existing is not namespace for existing in namespaces)
+        ):
+            namespaces.append(namespace)
+    return namespaces
+
+
+def _check_hybrid_helper_signature(target: Callable[..., Any]) -> None:
+    """Reject a helper that cannot be called as ``(block_spec, attention_cls)``."""
+
+    try:
+        inspect.signature(target).bind(object(), object())
+    except TypeError as exc:
+        raise TypeError(
+            "TPR hybrid spec requires _patch_standard_attention_specs(block_spec, attention_cls); "
+            f"got {inspect.signature(target)}"
+        ) from exc
+
+
+@contextmanager
+def _tpr_hybrid_helper(namespaces: list[dict[str, Any]]) -> Iterator[list[type]]:
+    """Temporarily chain every provider helper to the TPR replacement."""
+
+    calls: list[type] = []
+    saved = [(namespace, namespace[_HYBRID_SPEC_HELPER]) for namespace in namespaces]
+    try:
+        for namespace, current in saved:
+            target = current
+            while getattr(target, "_tpr_hybrid_spec", False):
+                target = target.__wrapped__
+            namespace[_HYBRID_SPEC_HELPER] = _make_hybrid_spec_patch(target, calls)
+        yield calls
+    finally:
+        for namespace, current in reversed(saved):
+            namespace[_HYBRID_SPEC_HELPER] = current
+
+
+def _make_hybrid_spec_patch(target: Callable[..., Any], calls: list[type]) -> Callable[[Any, Any], None]:
+    """Wrap one hybrid provider spec helper with the TPR replacement."""
+
+    @wraps(target)
+    def tpr_patch(block_spec: Any, attention_cls: Any) -> None:
+        # The provider helper recognises standard attention through
+        # ``issubclass(module, SelfAttention)`` and retags it, so the TPR
+        # replacement must run afterwards on the already retagged block.
+        target(block_spec, attention_cls)
+        # Register the Qwen3.5 full-attention wrapper before the replacement.
+        from . import attention_qwen3vl  # noqa: F401  # sets Qwen3VLSelfAttention.tpr_wrapper
+
+        # The provider keeps its own spec object and ignores return values, so
+        # the already retagged block is adapted in place.  The two-pass engine
+        # leaves it untouched if any layer is rejected.
+        _replace_attention_specs_in_place(block_spec)
+        calls.append(attention_cls)
+
+    tpr_patch._tpr_hybrid_spec = True
+    return tpr_patch
 
 
 def _validate_tpr_parallel_sizes(sizes: dict[str, int]) -> int:
@@ -241,7 +375,8 @@ def _trajectory_keys_from_minibatch(data: Any) -> tuple[str, ...]:
 def _assert_dense_model(model: Any) -> None:
     # Inspect the actual decoder slots, not just the presence of one supported
     # module somewhere in a potentially mixed model. Native VERL is unchanged.
-    layers = getattr(getattr(model, "decoder", None), "layers", ())
+    # A multimodal outer model keeps its text decoder under ``language_model``.
+    layers = getattr(resolve_text_decoder_root(model).decoder, "layers", ())
     if not layers or any(not isinstance(getattr(layer, "self_attention", None), TPRSelfAttention) for layer in layers):
         raise TypeError("TPR PPO requires every decoder layer to use TPRSelfAttention")
 
@@ -377,19 +512,23 @@ def run_tpr_forward_backward_batch(
     def run_one_tree(tree_plan):
         sp_tp_size = tp_size if getattr(config, "sequence_parallel", False) else 1
         if cp_runtime.ring is not None:
-            shard_for_segment = lambda segment: cp_runtime.ring.make_sequence_shard(segment.length)
+
+            def shard_for_segment(segment):
+                return cp_runtime.ring.make_sequence_shard(segment.length)
         elif sp_tp_size > 1:
-            shard_for_segment = lambda segment: make_cp1_sp_sequence_shard(
-                segment.length,
-                sp_tp_size=sp_tp_size,
-            )
+
+            def shard_for_segment(segment):
+                return make_cp1_sp_sequence_shard(
+                    segment.length,
+                    sp_tp_size=sp_tp_size,
+                )
         else:
             shard_for_segment = None
         callback, counts = objective.bind_tree(tree_plan, shard_for_segment=shard_for_segment)
         executor = SegmentExecutor(
             model,
             tree_plan.segment_plan,
-            expected_layer_numbers=prepared_model.layer_numbers,
+            expected_layers_by_state_type=prepared_model.layers_by_state_type,
             prepared_model=prepared_model,
             active_segment_ids=tree_plan.active_segment_ids,
             loss_scale_func=getattr(config, "grad_scale_func", None),
@@ -459,20 +598,36 @@ def run_tpr_forward_backward_batch(
 _SpecT = TypeVar("_SpecT")
 
 
-def replace_self_attention_with_tpr(transformer_layer_spec: _SpecT) -> _SpecT:
-    """Copy a dense attention spec while preserving its configuration.
+def _replace_attention_specs_in_place(
+    transformer_layer_spec: object,
+    *,
+    leave_unchanged: tuple[type, ...] = (),
+) -> None:
+    """Validate every layer spec, then replace its attention module in place.
 
     Both forms used by the local verl model builders are accepted: a single
     TransformerLayer ``ModuleSpec`` and a TransformerBlock submodule object
     containing ``layer_specs``.  Only the nested attention module class is
     changed; its params, submodules, and metainfo are preserved.
+
+    The first pass only validates and builds the replacement plan, so a
+    rejected layer leaves the caller's spec untouched; the second pass applies
+    the plan.  Callers that must not mutate their input use
+    :func:`replace_self_attention_with_tpr`, which deep-copies first.
+
+    Args:
+        transformer_layer_spec: Layer or block spec to adapt in place.
+        leave_unchanged: Module classes that stay as they are, for example a
+            module the caller will wrap through another installation path.
+
+    Raises:
+        TypeError: If a layer is not a ``ModuleSpec``, its attention is not a
+            ``ModuleSpec``, or an attention module is unsupported.
+        ValueError: If a layer spec does not define ``self_attention``.
     """
 
-    if transformer_layer_spec is None:
-        raise TypeError("transformer_layer_spec must not be None")
-
-    copied_spec = copy.deepcopy(transformer_layer_spec)
-    layer_specs = _get_layer_specs(copied_spec)
+    layer_specs = _get_layer_specs(transformer_layer_spec)
+    planned: list[tuple[ModuleSpec, ModuleSpec]] = []
 
     for index, layer_spec in enumerate(layer_specs):
         if not isinstance(layer_spec, ModuleSpec):
@@ -489,17 +644,52 @@ def replace_self_attention_with_tpr(transformer_layer_spec: _SpecT) -> _SpecT:
             )
 
         attention_module = get_module(attention_spec)
-        if attention_module is TPRSelfAttention:
+        wrapper = wrapper_for_module(attention_module)
+        if wrapper is not None:
+            planned.append((layer_spec, replace(attention_spec, module=wrapper)))
             continue
-        if attention_module is not SelfAttention:
-            module_name = getattr(attention_module, "__name__", repr(attention_module))
-            raise TypeError(
-                f"layer_specs[{index}] uses unsupported attention module {module_name}; "
-                "TPR requires Megatron SelfAttention"
-            )
+        if is_wrapper_module(attention_module):
+            continue
+        if attention_module in leave_unchanged:
+            continue
 
-        layer_submodules.self_attention = replace(attention_spec, module=TPRSelfAttention)
+        module_name = getattr(attention_module, "__name__", repr(attention_module))
+        registered_names = ", ".join(registered_state_type_names())
+        raise TypeError(
+            f"layer_specs[{index}] uses unsupported attention module {module_name}; "
+            f"TPR supports the registered state types: {registered_names}"
+        )
 
+    for layer_spec, attention_spec in planned:
+        layer_spec.submodules.self_attention = attention_spec
+
+
+def replace_self_attention_with_tpr(
+    transformer_layer_spec: _SpecT,
+    *,
+    leave_unchanged: tuple[type, ...] = (),
+) -> _SpecT:
+    """Copy a dense attention spec while preserving its configuration.
+
+    Both forms used by the local verl model builders are accepted: a single
+    TransformerLayer ``ModuleSpec`` and a TransformerBlock submodule object
+    containing ``layer_specs``.  Only the nested attention module class is
+    changed; its params, submodules, and metainfo are preserved.
+
+    Args:
+        transformer_layer_spec: Layer or block spec to adapt.
+        leave_unchanged: Module classes that stay as they are, for example a
+            module the caller will wrap through another installation path.
+
+    Returns:
+        An adapted copy of ``transformer_layer_spec``.
+    """
+
+    if transformer_layer_spec is None:
+        raise TypeError("transformer_layer_spec must not be None")
+
+    copied_spec = copy.deepcopy(transformer_layer_spec)
+    _replace_attention_specs_in_place(copied_spec, leave_unchanged=leave_unchanged)
     return copied_spec
 
 

@@ -7,6 +7,7 @@ _PRODUCTION_EXPORTS = {
     "build_sharded_rotary_pos_emb": "verl_tpr.executor",
     "build_suffix_rotary_pos_emb": "verl_tpr.executor",
     "classify_ring_block": "verl_tpr.ring_layout",
+    "GDNLayerState": "verl_tpr.gdn_state",
     "get_tpr_attention_context": "verl_tpr.context",
     "iter_valid_sequence_slices": "verl_tpr.ring_layout",
     "KVPrefixAnchors": "verl_tpr.state",
@@ -28,6 +29,7 @@ _PRODUCTION_EXPORTS = {
     "SequenceShard": "verl_tpr.ring",
     "TPRAttentionBackend": "verl_tpr.context",
     "TPRAttentionContext": "verl_tpr.context",
+    "TPRGatedDeltaNet": "verl_tpr.gdn",
     "TPRSelfAttention": "verl_tpr.attention",
     "use_tpr_attention_context": "verl_tpr.context",
 }
