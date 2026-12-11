@@ -1,3 +1,6 @@
+# Daytona v2 code interpreter; use as actor_rollout_ref.rollout.multi_turn.tool_config_path.
+# Needs `pip install 'daytona>=2.12,<3'`, DAYTONA_V2_API_URL and DAYTONA_API_KEY.
+# verl creates one sandbox per tool call, so live sandboxes follow rollout concurrency, not rate_limit.
 tools:
   - class_name: "recipe.retool.daytona_sandbox_tool.CustomDaytonaSandboxTool"
     config:
