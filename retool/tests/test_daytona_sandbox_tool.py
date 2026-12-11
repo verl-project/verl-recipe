@@ -20,7 +20,9 @@ needs_sdk2 = pytest.mark.skipif(not SDK2, reason="needs Daytona SDK 2.x")
 
 @pytest.fixture(autouse=True)
 def daytona_env(monkeypatch):
-    for name in ("DAYTONA_API_URL", "DAYTONA_V0_API_URL", "DAYTONA_V2_API_URL", "DAYTONA_JWT_TOKEN"):
+    for name in ("DAYTONA_API_URL", "DAYTONA_SERVER_URL", "DAYTONA_V0_API_URL", "DAYTONA_V2_API_URL"):
+        monkeypatch.delenv(name, raising=False)
+    for name in ("DAYTONA_JWT_TOKEN", "DAYTONA_PROJECT_ID"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("DAYTONA_API_KEY", "test-key")
 
@@ -32,46 +34,43 @@ def bind(real, *args, **kwargs):
 class FakeSandbox:
     """A sandbox whose methods bind to the real SDK sandbox class of the selected service."""
 
-    def __init__(self, real_cls, state="started", sandbox_id="sb-1"):
+    def __init__(self, real_cls, state="started", sandbox_id="sb-1", reason="exited", error=None):
         self.real_cls, self.state, self.id, self.error = real_cls, state, sandbox_id, None
+        self.process, self.run_error = SimpleNamespace(reason=reason), error
         self.calls = []
 
     async def delete(self, **kwargs):
         bind(self.real_cls.delete, **kwargs)
         self.calls.append(("delete", kwargs))
+        self.state, self.error = "destroyed", None  # as the SDK's _observe_destroyed does
 
     async def run_code(self, code, **kwargs):  # v2 surface
         bind(self.real_cls.run_code, code, **kwargs)
         self.calls.append(("run_code", code, kwargs))
         logs = SimpleNamespace(stdout="2\n", stderr="")
-        return SimpleNamespace(logs=logs, results=(), error=None)
+        return SimpleNamespace(logs=logs, results=(), error=self.run_error, process=self.process)
 
 
 def make_tool(**config):
     return dst.CustomDaytonaSandboxTool({"type": "native", **config}, None)
 
 
-def patch_v2(monkeypatch, tool, sandbox=None, create_error=None, leftovers=()):
+def patch_v2(monkeypatch, tool, sandbox=None, create_error=None):
+    """Replace v2 create; ``create_error`` fails only the first call, as a request that committed server-side."""
     from daytona.v2 import AsyncSandbox
     from daytona.v2.daytona import AsyncDaytona as V2
 
     sandbox = sandbox or FakeSandbox(AsyncSandbox)
-    seen = {}
+    seen = {"create": []}
 
     async def create(image=None, **kwargs):
         bind(V2.create, image, **kwargs)
-        seen["create"] = (image, kwargs)
-        if create_error is not None:
+        seen["create"].append((image, kwargs))
+        if create_error is not None and len(seen["create"]) == 1:
             raise create_error
         return sandbox
 
-    async def search(**kwargs):
-        bind(V2.search, **kwargs)
-        seen["search"] = kwargs
-        return SimpleNamespace(items=list(leftovers))
-
     monkeypatch.setattr(tool._daytona, "create", create)
-    monkeypatch.setattr(tool._daytona, "search", search)
     return sandbox, seen
 
 
@@ -104,7 +103,7 @@ def test_v2_create_execute_release_round_trip(monkeypatch):
         return instance_id, response, metrics
 
     instance_id, response, metrics = asyncio.run(run())
-    image, kwargs = seen["create"]
+    ((image, kwargs),) = seen["create"]
     assert image is None
     assert kwargs["idempotency_key"] == instance_id
     assert kwargs["labels"]["instance_id"] == instance_id
@@ -122,8 +121,10 @@ def test_v2_unstarted_sandbox_is_deleted_and_raises(monkeypatch):
     from daytona.v2 import AsyncSandbox
 
     tool = make_tool(api_version="v2")
-    sandbox, _ = patch_v2(monkeypatch, tool, sandbox=FakeSandbox(AsyncSandbox, state="creating"))
-    with pytest.raises(RuntimeError, match="Daytona v2 sandbox sb-1 is 'creating', not started"):
+    sandbox = FakeSandbox(AsyncSandbox, state="error")
+    sandbox.error = "image pull failed"
+    patch_v2(monkeypatch, tool, sandbox=sandbox)
+    with pytest.raises(RuntimeError, match="sb-1 is 'error', not started: image pull failed"):
         asyncio.run(tool.create())
     assert sandbox.calls == [("delete", {"timeout": 60})]
     assert tool._sandboxes == {}
@@ -131,17 +132,70 @@ def test_v2_unstarted_sandbox_is_deleted_and_raises(monkeypatch):
 
 @needs_sdk2
 @pytest.mark.parametrize("error", ["request_timeout", "cancelled"])
-def test_v2_failed_or_cancelled_create_deletes_leftovers(monkeypatch, error):
-    from daytona.v2 import AsyncSandbox, SandboxCreateRequestTimeoutError
+def test_v2_failed_or_cancelled_create_deletes_committed_sandbox(monkeypatch, error):
+    from daytona.v2 import SandboxCreateRequestTimeoutError
 
     exc = SandboxCreateRequestTimeoutError("key") if error == "request_timeout" else asyncio.CancelledError()
     tool = make_tool(api_version="v2")
-    leftover = FakeSandbox(AsyncSandbox, sandbox_id="sb-orphan")
-    _, seen = patch_v2(monkeypatch, tool, create_error=exc, leftovers=[leftover])
+    committed, seen = patch_v2(monkeypatch, tool, create_error=exc)
     with pytest.raises(type(exc)):
-        asyncio.run(tool.create(instance_id="11111111-2222-3333-4444-555555555555"))
-    assert seen["search"] == {"labels": {"framework": "verl", "instance_id": "11111111-2222-3333-4444-555555555555"}}
-    assert leftover.calls == [("delete", {"timeout": 60})]
+        asyncio.run(tool.create())
+    first, replay = seen["create"]
+    assert replay == first  # same idempotency key and arguments, so the API returns the committed sandbox
+    assert committed.calls == [("delete", {"timeout": 60})]
+    assert tool._sandboxes == {}
+
+
+@needs_sdk2
+@pytest.mark.parametrize(
+    "reason, error, expected",
+    [
+        ("timed_out", None, "2\nExecution ended early: timed_out"),
+        ("exited", ("Traceback:\n", "ZeroDivisionError"), "2\nZeroDivisionError: x\nTraceback:\n\nZeroDivisionError"),
+    ],
+)
+def test_v2_execute_reports_early_end_and_traceback(monkeypatch, reason, error, expected):
+    from daytona.v2 import AsyncSandbox
+
+    tool = make_tool(api_version="v2")
+    error = error and SimpleNamespace(name="ZeroDivisionError", value="x", traceback=error)
+    patch_v2(monkeypatch, tool, sandbox=FakeSandbox(AsyncSandbox, reason=reason, error=error))
+
+    async def run():
+        instance_id, _ = await tool.create()
+        return await tool.execute(instance_id, {"code": "1"})
+
+    response, _, metrics = asyncio.run(run())
+    assert response.text == expected
+    assert metrics["had_error"]
+
+
+@needs_sdk2
+def test_cancelled_release_still_deletes(monkeypatch):
+    from daytona.v2 import AsyncSandbox
+
+    tool = make_tool(api_version="v2")
+    gate = asyncio.Event()
+
+    class SlowDelete(FakeSandbox):
+        async def delete(self, **kwargs):
+            await gate.wait()
+            await super().delete(**kwargs)
+
+    sandbox, _ = patch_v2(monkeypatch, tool, sandbox=SlowDelete(AsyncSandbox))
+
+    async def run():
+        instance_id, _ = await tool.create()
+        release = asyncio.create_task(tool.release(instance_id))
+        await asyncio.sleep(0)
+        release.cancel()
+        gate.set()
+        with pytest.raises(asyncio.CancelledError):
+            await release
+        await asyncio.sleep(0)
+
+    asyncio.run(run())
+    assert sandbox.calls == [("delete", {"timeout": 60})]
 
 
 @needs_sdk2
@@ -151,6 +205,8 @@ def test_v2_failed_or_cancelled_create_deletes_leftovers(monkeypatch, error):
         ({"api_version": "v2", "snapshot": "s"}, {}, "takes an `image`"),
         ({"api_version": "v2", "api_url": "https://x"}, {}, "set DAYTONA_V2_API_URL"),
         ({"api_version": "v2"}, {"DAYTONA_API_URL": "https://staging.example"}, "set DAYTONA_V2_API_URL"),
+        ({"api_version": "v2"}, {"DAYTONA_SERVER_URL": "https://staging.example"}, "ignores DAYTONA_SERVER_URL"),
+        ({"api_version": "v2"}, {"DAYTONA_V2_API_URL": " "}, "DAYTONA_V2_API_URL is set but empty"),
         ({"api_version": "v0", "image": "i"}, {}, "takes a `snapshot`"),
     ],
 )
@@ -171,6 +227,12 @@ def test_v2_explicit_endpoint_is_accepted(monkeypatch):
     monkeypatch.setenv("DAYTONA_API_URL", "https://legacy.example")
     monkeypatch.setenv("DAYTONA_V2_API_URL", "https://v2.example")
     assert make_tool(api_version="v2")._api_version == "v2"
+
+
+@needs_sdk2
+def test_project_id_reaches_the_client(monkeypatch):
+    monkeypatch.setenv("DAYTONA_PROJECT_ID", "ambient")
+    assert make_tool(project_id="chosen")._root._config.project_id == "chosen"
 
 
 def test_v0_default_keeps_create_params_and_output_format(monkeypatch):

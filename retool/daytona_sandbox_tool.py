@@ -83,8 +83,11 @@ def _check_sdk2_endpoint(api_version: str, config: dict[str, Any]) -> None:
     selected = f"DAYTONA_{api_version.upper()}_API_URL"
     if config.get("api_url"):
         raise ValueError(f"Daytona SDK 2.x ignores the api_url config; set {selected} instead.")
-    if os.getenv("DAYTONA_API_URL") and not os.getenv(selected):
-        raise ValueError(f"Daytona SDK 2.x ignores DAYTONA_API_URL; set {selected} to choose the endpoint.")
+    if selected in os.environ and not os.environ[selected].strip():
+        raise ValueError(f"{selected} is set but empty.")
+    for legacy in ("DAYTONA_API_URL", "DAYTONA_SERVER_URL"):
+        if os.getenv(legacy, "").strip() and selected not in os.environ:
+            raise ValueError(f"Daytona SDK 2.x ignores {legacy}; set {selected} to choose the endpoint.")
 
 
 def _resolve_daytona_auth(config: dict[str, Any]) -> dict[str, str]:
@@ -142,7 +145,7 @@ class CustomDaytonaSandboxTool(BaseTool):
 
         resolved_config = {**config, **auth_config}
         client_config = {}
-        for key in ("api_key", "api_url", "target", "jwt_token", "organization_id"):
+        for key in ("api_key", "api_url", "target", "jwt_token", "organization_id", "project_id"):
             value = resolved_config.get(key)
             if value is not None:
                 client_config[key] = value
@@ -218,35 +221,39 @@ class CustomDaytonaSandboxTool(BaseTool):
         """Create a started v2 sandbox, deleting whatever a failed or unfinished create left behind."""
         idle_seconds = int(self._auto_stop_interval * 60)
         lifecycle = {"idle_expiry_seconds": idle_seconds, "on_idle_timeout": "delete"} if idle_seconds else None
+        create_args = {
+            "name": name,
+            "env": self._env_vars or None,
+            "labels": labels,
+            **({"lifecycle_policy": lifecycle} if lifecycle else {}),
+            # The full instance id, not the name-derived key, so short-name collisions never share a sandbox.
+            "idempotency_key": instance_id,
+            "wait_seconds": int(self._create_timeout),
+        }
         try:
-            sandbox = await self._daytona.create(
-                self._image,
-                name=name,
-                env=self._env_vars or None,
-                labels=labels,
-                **({"lifecycle_policy": lifecycle} if lifecycle else {}),
-                # The full instance id, not the name-derived key, so short-name collisions never share a sandbox.
-                idempotency_key=instance_id,
-                wait_seconds=int(self._create_timeout),
-            )
+            sandbox = await self._daytona.create(self._image, **create_args)
         except BaseException:
             # The request can fail or be cancelled after the API committed the sandbox.
-            await asyncio.shield(self._delete_v2_instance(instance_id))
+            await asyncio.shield(self._delete_v2_committed(create_args))
             raise
         # v2 create returns instead of raising when its wait ends early or the sandbox errors.
         if sandbox.state != "started":
-            await sandbox.delete(timeout=self._delete_timeout)
-            raise RuntimeError(f"Daytona v2 sandbox {sandbox.id} is {sandbox.state!r}, not started: {sandbox.error}")
+            failure = f"Daytona v2 sandbox {sandbox.id} is {sandbox.state!r}, not started: {sandbox.error}"
+            await asyncio.shield(sandbox.delete(timeout=self._delete_timeout))
+            raise RuntimeError(failure)
         return sandbox
 
-    async def _delete_v2_instance(self, instance_id: str) -> None:
-        """Best-effort delete of v2 sandboxes labelled with this instance id; idle expiry is the backstop."""
+    async def _delete_v2_committed(self, create_args: dict[str, Any]) -> None:
+        """Best-effort delete of a sandbox a failed create may have committed; idle expiry is the backstop.
+
+        Replaying the create with the same idempotency key and arguments returns that sandbox, as the SDK's
+        SandboxCreateRequestTimeoutError prescribes; label search is eventually consistent and can miss it.
+        """
         try:
-            page = await self._daytona.search(labels={"framework": "verl", "instance_id": instance_id})
-            for sandbox in page.items:
-                await sandbox.delete(timeout=self._delete_timeout)
+            sandbox = await self._daytona.create(self._image, **create_args)
+            await sandbox.delete(timeout=self._delete_timeout)
         except Exception as exc:
-            logger.warning("Could not clean up Daytona v2 sandboxes for instance %s: %s", instance_id, exc)
+            logger.warning("Could not clean up Daytona v2 sandbox %s: %s", create_args["idempotency_key"], exc)
 
     @rollout_trace_op
     async def execute(self, instance_id: str, parameters: dict[str, Any], **kwargs) -> tuple[ToolResponse, float, dict]:
@@ -270,15 +277,22 @@ class CustomDaytonaSandboxTool(BaseTool):
         if self._api_version == "v2":
             result = await self._rate_limited(sandbox.run_code(code, language="python", timeout=timeout, env=envs))
             stdout, stderr = result.logs.stdout, result.logs.stderr
+            ended_early = result.process.reason != "exited"
+            if ended_early:  # The output may be partial even without a Python error.
+                stderr = f"{stderr.rstrip()}\nExecution ended early: {result.process.reason}".lstrip()
         else:
             result = await self._rate_limited(sandbox.code_interpreter.run_code(code, timeout=timeout, envs=envs))
             stdout, stderr = result.stdout, result.stderr
+            ended_early = False
 
         output = stdout + stderr
         if result.error is not None:
             error_text = f"{result.error.name}: {result.error.value}"
-            if result.error.traceback:
-                error_text = f"{error_text}\n{result.error.traceback}"
+            traceback = result.error.traceback
+            if not isinstance(traceback, str | None):  # v2 returns a tuple of frames
+                traceback = "\n".join(traceback)
+            if traceback:
+                error_text = f"{error_text}\n{traceback}"
             output = f"{output.rstrip()}\n{error_text}".strip()
 
         self._instance_dict[instance_id]["reward"].append(output)
@@ -287,7 +301,7 @@ class CustomDaytonaSandboxTool(BaseTool):
             "daytona_api_version": self._api_version,
             "stdout_chars": len(stdout),
             "stderr_chars": len(stderr),
-            "had_error": result.error is not None,
+            "had_error": result.error is not None or ended_early,
             "error_name": None if result.error is None else result.error.name,
         }
         return ToolResponse(text=output), 0.0, metrics
@@ -299,8 +313,9 @@ class CustomDaytonaSandboxTool(BaseTool):
     async def release(self, instance_id: str, **kwargs) -> None:
         """Delete the Daytona sandbox and clean up local state."""
         sandbox = self._sandboxes.pop(instance_id)
-        await self._rate_limited(sandbox.delete(timeout=self._delete_timeout))
-        del self._instance_dict[instance_id]
+        self._instance_dict.pop(instance_id, None)
+        # Shielded so a cancelled rollout still finishes deleting the sandbox.
+        await asyncio.shield(self._rate_limited(sandbox.delete(timeout=self._delete_timeout)))
 
     async def close(self) -> None:
         """Close the underlying Daytona client."""

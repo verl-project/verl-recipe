@@ -88,8 +88,8 @@ The scripts above use Sandbox Fusion. To run code in Daytona instead, point
 - `recipe/retool/daytona_v2_tool_config.yaml`: Daytona v2 (`api_version: "v2"`). Install `daytona>=2.12,<3`
   and set `DAYTONA_V2_API_URL` and `DAYTONA_API_KEY`. Set `image` to an image name or `img_...` id that has
   Python unless your v2 deployment has a default image; without one, create fails with `BadRequestError`.
-  v2 rejects `snapshot`, `api_url`, and a `DAYTONA_API_URL` without `DAYTONA_V2_API_URL`
-  rather than falling back to v0 or Daytona Cloud.
+  v2 rejects `snapshot`, `api_url`, an empty `DAYTONA_V2_API_URL`, and `DAYTONA_API_URL` or
+  `DAYTONA_SERVER_URL` without `DAYTONA_V2_API_URL`, rather than falling back to v0 or Daytona Cloud.
 
 verl creates and deletes one sandbox per tool call, so peak sandbox count follows rollout concurrency;
 `rate_limit` caps concurrent Daytona calls per worker. Keep it below your organization's sandbox limit.
