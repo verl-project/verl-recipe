@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # DeepSWE | Qwen3.5-35B-A3B | R2E-Gym + ReAct (uni-agent) | TorchTitan trainer + vLLM rollout | TPU v7x
 #
-# Defaults are tuned for TPU v7x (2x2x2 FSDP8 x CP2 Ulysses trainer + 6 x 2x2x1 8xTP1 FP8 rollout hosts, 64k context,
-# 16 issues x 16 attempts = 256 trajectories/step, prefix caching + 512-token KV blocks, fused EP MoE
-# kernel, on-device fp32 AdamW, Splash block size 1024, frozen MoE router gate, 0.998_1.002 rollout
-# correction band, vLLM async_scheduling disabled for tpu-sync stability).
+# Defaults are tuned for TPU v7x (2x2x2 FSDP8 x CP2 Ulysses trainer + 6 x 2x2x1 4xTP2/EP2 FP8 rollout hosts,
+# 64k context, 16 issues x 16 attempts = 256 trajectories/step, prefix caching + 512-token KV blocks + 128-token
+# prefix match unit + 16k batched-token prefill budget, fused MoE decode kernel, CUSTOM batched-RPA attention,
+# on-device fp32 AdamW, Splash block size 1024, frozen MoE router gate, 0.998_1.002 rollout correction band, vLLM
+# async scheduling + trainer step precompile).
 #
 # Preprocess R2E-Gym into non-overlapping train/eval Parquet splits beforehand:
 #   PYTHONPATH=uni-agent python3 deepswe_tpu/prepare_data.py --local-save-dir "${RAY_DATA_HOME}/data/r2e_gym"
@@ -31,15 +32,16 @@ else
   DEEPSWE_MODULE="${DEEPSWE_MODULE:-deepswe_tpu.deepswe}"
 fi
 
-# Topology: trainer 2 hosts x 8 TensorCores (2x2x2), FSDP8 x CP2 Ulysses; 6 rollout replicas of 8 chips (2x2x1), TP8/EP8.
+# Topology: trainer 2 hosts x 8 TensorCores (2x2x2), FSDP8 x CP2 Ulysses; 6 rollout slices of 8 TensorCores (2x2x1)
+# running 4 x TP=2/EP=2 engines per host (GPU_MEMORY_UTILIZATION=0.70, USE_MOE_FUSED_EP_KERNEL=0 so
+# fused_moe_decode arms on all 40 MoE layers).
 export TPU_ACCELERATOR_TYPE="${TPU_ACCELERATOR_TYPE:-tpu7x}"
 export NNODES_TRAINER="${NNODES_TRAINER:-2}"
 export N_CHIPS_TRAINER="${N_CHIPS_TRAINER:-8}"
 export NNODES_ROLLOUT="${NNODES_ROLLOUT:-6}"
 export N_CHIPS_ROLLOUT="${N_CHIPS_ROLLOUT:-8}"
-# 8 x TP=1 engines per 2x2x1 host; needs verl-hardware-plugin#218 for zero-copy FP8 expert sync at TP=1.
-export ROLLOUT_TENSOR_PARALLEL_SIZE="${ROLLOUT_TENSOR_PARALLEL_SIZE:-1}"
-export ROLLOUT_EXPERT_PARALLEL_SIZE="${ROLLOUT_EXPERT_PARALLEL_SIZE:-1}"
+export ROLLOUT_TENSOR_PARALLEL_SIZE="${ROLLOUT_TENSOR_PARALLEL_SIZE:-2}"
+export ROLLOUT_EXPERT_PARALLEL_SIZE="${ROLLOUT_EXPERT_PARALLEL_SIZE:-${ROLLOUT_TENSOR_PARALLEL_SIZE}}"
 export ROLLOUT_LOAD_FORMAT="${ROLLOUT_LOAD_FORMAT:-dummy}"
 export TENSOR_PARALLEL_SIZE="${TENSOR_PARALLEL_SIZE:-1}"
 export CONTEXT_PARALLEL_SIZE="${CONTEXT_PARALLEL_SIZE:-2}"
@@ -101,16 +103,27 @@ export STATIC_MICRO_BATCH_LEN="${STATIC_MICRO_BATCH_LEN-$((MICRO_BATCH_SIZE * MA
 export PAD_TO_LENGTH_BUCKET="${PAD_TO_LENGTH_BUCKET:-2048}"
 
 # Sampler, prefix caching, and overlap.
-export MAX_NUM_SEQS="${MAX_NUM_SEQS:-64}"
-export MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-8192}"
-export GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.75}"
+export MAX_NUM_SEQS="${MAX_NUM_SEQS:-256}"
+export MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-16384}"
+export GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.70}"
 export ENABLE_PREFIX_CACHING="${ENABLE_PREFIX_CACHING:-True}"
 VLLM_BLOCK_SIZE="${VLLM_BLOCK_SIZE-512}"
 VLLM_PREFIX_MATCH_UNIT="${VLLM_PREFIX_MATCH_UNIT-128}"
-# Async scheduling is safe with verl-hardware-plugin#197 merged; precompile hides step-1 compile behind warmup.
-VLLM_ASYNC_SCHEDULING="${VLLM_ASYNC_SCHEDULING:-True}"
+# Optional vLLM engine kwargs (set empty to omit the override):
+# ROLLOUT_ATTENTION_BACKEND=CUSTOM selects PallasBatchedRPAAttentionBackend; ROLLOUT_KV_CACHE_DTYPE=fp8 selects FP8 KV.
+ROLLOUT_ATTENTION_BACKEND="${ROLLOUT_ATTENTION_BACKEND-CUSTOM}"
+ROLLOUT_KV_CACHE_DTYPE="${ROLLOUT_KV_CACHE_DTYPE:-}"
+VLLM_SEED="${VLLM_SEED-null}"
+VLLM_MAX_LOGPROBS="${VLLM_MAX_LOGPROBS-0}"
+VLLM_HEAD_DTYPE="${VLLM_HEAD_DTYPE-float32}"
+SAMPLER_POLL_INTERVAL="${SAMPLER_POLL_INTERVAL-0.1}"
+# Async scheduling is natively safe on vLLM 0.34.0 + vllm-torchtpu >= #3735 (90fbb22b); on vLLM 0.33.0 +
+# vllm-torchtpu >= #3631 (db02dc7a), use verl-hardware-plugin#223. Precompile hides step-1 compile behind warmup.
+export VLLM_ASYNC_SCHEDULING="${VLLM_ASYNC_SCHEDULING:-True}"
 PRECOMPILE_TRAIN_STEP="${PRECOMPILE_TRAIN_STEP:-True}"
 export NUM_WARMUP_BATCHES="${NUM_WARMUP_BATCHES:-4}"
+# verl#8978+ renamed NUM_WARMUP_BATCHES -> WATERMARK_BATCHES; export both for pre-/post-#8978 compatibility.
+export WATERMARK_BATCHES="${WATERMARK_BATCHES:-${NUM_WARMUP_BATCHES}}"
 # A prompt group sampled at step s that was dispatched at step d has span s - d + 1. With
 # max_off_policy_strategy=drop, groups whose span exceeds MAX_OFF_POLICY_THRESHOLD are dropped instead of trained
 # on ("wait" blocks sampling for them instead). NUM_WARMUP_BATCHES prefetched batches give spans up to
@@ -132,18 +145,26 @@ export SANDBOX_RUN_ID="${SANDBOX_RUN_ID:-deepswe-$(date +%m%d-%H%M%S)}"
 # vLLM-TorchTPU kernel flags, TorchTitan TPU options, tpu-sync options, and rollout correction band.
 TPU_MOE_SKIP_PADDED_TOKENS="${TPU_MOE_SKIP_PADDED_TOKENS:-1}"
 TPU_ENABLE_GDN_DYNAMIC_TILING="${TPU_ENABLE_GDN_DYNAMIC_TILING:-1}"
-USE_MOE_FUSED_EP_KERNEL="${USE_MOE_FUSED_EP_KERNEL:-1}"
+# At EP > 1, USE_MOE_FUSED_EP_KERNEL=1 arms Fused EP MoE first and blocks FUSED_MOE_DECODE_KERNEL (0/40 layers).
+export USE_MOE_FUSED_EP_KERNEL="${USE_MOE_FUSED_EP_KERNEL:-0}"
 SPLASH_MAX_BLOCK_SIZE="${SPLASH_MAX_BLOCK_SIZE-1024}"
 FROZEN_PARAM_REGEX="${FROZEN_PARAM_REGEX-moe.router.gate}"
 # Opt-in: set GDN_ROW_SLOT_LEN=32768 when using an image built with google-pytorch/torchtitan#142.
 GDN_ROW_SLOT_LEN="${GDN_ROW_SLOT_LEN:-}"
-TPU_SYNC_VERIFY_PARITY="${TPU_SYNC_VERIFY_PARITY:-off}"
+TPU_SYNC_VERIFY_PARITY="${TPU_SYNC_VERIFY_PARITY:-norm}"
 TPU_SYNC_RELEASE_BUFFERS="${TPU_SYNC_RELEASE_BUFFERS:-True}"
 TPU_SYNC_RECEIVE_INTO_VLLM="${TPU_SYNC_RECEIVE_INTO_VLLM:-off}"
+ROLLOUT_EXPERT_PARALLEL="${ROLLOUT_EXPERT_PARALLEL:-True}"
+export ROLLOUT_FP8_MOE="${ROLLOUT_FP8_MOE:-True}"
 export QUANTIZE_ON_LOAD_PREFIXES="${QUANTIZE_ON_LOAD_PREFIXES:-experts,shared_expert}"
 export FUSED_MOE_DECODE_KERNEL="${FUSED_MOE_DECODE_KERNEL:-1}"
+if [[ "${FUSED_MOE_DECODE_KERNEL}" != "0" ]]; then
+  export FUSED_MOE_DECODE_KERNEL_MAX_TOKENS="${FUSED_MOE_DECODE_KERNEL_MAX_TOKENS-256}"
+else
+  FUSED_MOE_DECODE_KERNEL_MAX_TOKENS="${FUSED_MOE_DECODE_KERNEL_MAX_TOKENS-}"
+fi
 export TPU_SLICE_BUILDER_HEARTBEAT_INTERVAL="${TPU_SLICE_BUILDER_HEARTBEAT_INTERVAL:-30m}"
-export VLLM_RAY_EXTRA_ENV_VARS_TO_COPY="${VLLM_RAY_EXTRA_ENV_VARS_TO_COPY:-LIBTPU_INIT_ARGS,TPU_ACCELERATOR_TYPE,TPU_MOE_SKIP_PADDED_TOKENS,TPU_ENABLE_GDN_DYNAMIC_TILING,QUANTIZE_ON_LOAD_PREFIXES,TPU_SLICE_BUILDER_HEARTBEAT_INTERVAL,FUSED_MOE_DECODE_KERNEL}"
+export VLLM_RAY_EXTRA_ENV_VARS_TO_COPY="${VLLM_RAY_EXTRA_ENV_VARS_TO_COPY:-LIBTPU_INIT_ARGS,TPU_ACCELERATOR_TYPE,TPU_MOE_SKIP_PADDED_TOKENS,TPU_ENABLE_GDN_DYNAMIC_TILING,QUANTIZE_ON_LOAD_PREFIXES,TPU_SLICE_BUILDER_HEARTBEAT_INTERVAL,FUSED_MOE_DECODE_KERNEL,FUSED_MOE_DECODE_KERNEL_MAX_TOKENS,USE_MOE_FUSED_EP_KERNEL,VLLM_ASYNC_SCHEDULING}"
 # Advantage estimator: rloo (LOO mean, unscaled) or grpo_loo (LOO mean + LOO std scale, registered in deepswe.py).
 export ADV_ESTIMATOR="${ADV_ESTIMATOR:-grpo_loo}"
 # Rollout correction: token-level TIS paired with geometric-mean (seq_mean_k1) and symmetric K2 (seq_mean_k2)
@@ -239,11 +260,39 @@ OPTIMIZATION_OVERRIDES=(
   "++ray_kwargs.ray_init.runtime_env.env_vars.VLLM_RAY_EXTRA_ENV_VARS_TO_COPY='${VLLM_RAY_EXTRA_ENV_VARS_TO_COPY}'"
   "++ray_kwargs.ray_init.runtime_env.env_vars.FUSED_MOE_DECODE_KERNEL='${FUSED_MOE_DECODE_KERNEL}'"
   # Trainer sends FP8 experts in the zero-copy layout, so tpu-sync only stages the non-expert weights.
-  "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.rollout_expert_parallel=True"
-  "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.rollout_fp8_moe=True"
+  "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.rollout_expert_parallel=${ROLLOUT_EXPERT_PARALLEL}"
+  "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.rollout_fp8_moe=${ROLLOUT_FP8_MOE}"
 )
+if [[ -n "${FUSED_MOE_DECODE_KERNEL_MAX_TOKENS}" ]]; then
+  OPTIMIZATION_OVERRIDES+=(
+    "++ray_kwargs.ray_init.runtime_env.env_vars.FUSED_MOE_DECODE_KERNEL_MAX_TOKENS='${FUSED_MOE_DECODE_KERNEL_MAX_TOKENS}'"
+  )
+fi
+if [[ "${VLLM_ASYNC_SCHEDULING,,}" == "true" ]]; then
+  OPTIMIZATION_OVERRIDES+=(
+    "++ray_kwargs.ray_init.runtime_env.env_vars.VLLM_ASYNC_SCHEDULING='${VLLM_ASYNC_SCHEDULING}'"
+  )
+fi
 if [[ -n "${PYTHONPATH:-}" ]]; then
   OPTIMIZATION_OVERRIDES+=("++ray_kwargs.ray_init.runtime_env.env_vars.PYTHONPATH='${PYTHONPATH}'")
+fi
+if [[ -n "${ROLLOUT_ATTENTION_BACKEND}" ]]; then
+  OPTIMIZATION_OVERRIDES+=("++actor_rollout_ref.rollout.engine_kwargs.vllm.attention_backend=${ROLLOUT_ATTENTION_BACKEND}")
+fi
+if [[ -n "${ROLLOUT_KV_CACHE_DTYPE}" ]]; then
+  OPTIMIZATION_OVERRIDES+=("++actor_rollout_ref.rollout.engine_kwargs.vllm.kv_cache_dtype=${ROLLOUT_KV_CACHE_DTYPE}")
+fi
+if [[ -n "${VLLM_SEED}" ]]; then
+  OPTIMIZATION_OVERRIDES+=("++actor_rollout_ref.rollout.engine_kwargs.vllm.seed=${VLLM_SEED}")
+fi
+if [[ -n "${VLLM_MAX_LOGPROBS}" ]]; then
+  OPTIMIZATION_OVERRIDES+=("++actor_rollout_ref.rollout.engine_kwargs.vllm.max_logprobs=${VLLM_MAX_LOGPROBS}")
+fi
+if [[ -n "${VLLM_HEAD_DTYPE}" ]]; then
+  OPTIMIZATION_OVERRIDES+=("++actor_rollout_ref.rollout.engine_kwargs.vllm.hf_overrides.head_dtype=${VLLM_HEAD_DTYPE}")
+fi
+if [[ -n "${SAMPLER_POLL_INTERVAL}" ]]; then
+  OPTIMIZATION_OVERRIDES+=("trainer.v1.sampler.poll_interval=${SAMPLER_POLL_INTERVAL}")
 fi
 # Clear verl main's hard-coded no_enable_prefix_caching=True via null (dropped by vllm_async_server.py),
 # which works both before and after verl#8614 lands.
