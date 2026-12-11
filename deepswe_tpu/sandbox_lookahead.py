@@ -11,13 +11,16 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Decide which sandbox images to keep warm, one training step ahead.
+"""Decide which sandbox images to keep warm, one or more training steps ahead.
 
 The sandbox provider only offers ``prewarm`` and ``unwarm``. When to call them is this recipe's decision, made here:
 
 * :func:`sandbox_requests` reads which image each sample of a batch or dataset will run in.
-* :class:`WarmPools` turns the batches that are currently live into ``prewarm``/``unwarm`` calls.
-* :class:`LookaheadBatches` hands out training batches while warming the next one in the background.
+* :class:`WarmPools` turns the batches that are currently live into ``prewarm``/``unwarm`` calls, with optional
+  non-blocking CRD prewarming (``VERL_SANDBOX_LOOKAHEAD_NONBLOCK=1``).
+* :class:`LookaheadBatches` hands out training batches while warming up to ``VERL_SANDBOX_LOOKAHEAD_DEPTH`` future
+  batches in the background, tracking fractional-step refills (``VERL_SANDBOX_LOOKAHEAD_FRAC_ACCOUNTING=1``) and
+  enforcing a high-water cap on live handed-out batches (``VERL_SANDBOX_MAX_HANDED_OUT``).
 
 Nothing here imports ``verl``, so the module can be tested without a trainer.
 """
@@ -27,6 +30,7 @@ from __future__ import annotations
 import collections
 import json
 import logging
+import os
 import threading
 from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -36,11 +40,19 @@ from uni_agent.sandbox.base import SandboxConfig
 from uni_agent.tasks import TaskConfigResolver
 
 logger = logging.getLogger(__name__)
+logger.setLevel(os.getenv("VERL_LOGGING_LEVEL") or "INFO")
 
 GKE_PROVIDER = "gke_agent_sandbox"
+_STEP_EPS = 1e-9
 
 # One warm pool: the image plus the provider options (JSON) its sandboxes are created with.
 PoolKey = tuple[str, str]
+
+
+def _env_truthy(name: str, default: str = "0") -> bool:
+    raw = os.getenv(name)
+    value = default if raw is None or not raw.strip() else raw
+    return value.strip().lower() in ("1", "true", "yes")
 
 
 def _task_of(row: Mapping[str, Any]) -> Mapping[str, Any] | None:
@@ -96,15 +108,29 @@ class WarmPools:
     sandbox without a warm pool still starts, only slower.
     """
 
-    def __init__(self, prewarm: Callable[..., Any], unwarm: Callable[..., Any], timeout: float | None = None) -> None:
+    def __init__(
+        self,
+        prewarm: Callable[..., Any],
+        unwarm: Callable[..., Any],
+        timeout: float | None = None,
+        *,
+        nonblock: bool | None = None,
+    ) -> None:
         self._prewarm = prewarm
         self._unwarm = unwarm
         self._timeout = timeout
+        self._nonblock = nonblock
         self._lock = threading.Lock()
         self._live: dict[str, dict[PoolKey, int]] = {}
         self._pending: dict[str, Future[None]] = {}
         self._warmed: dict[PoolKey, int] = {}  # only touched on the worker thread
+        self._warmed_count: int = 0
         self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sandbox-warm")
+
+    def stats(self) -> tuple[int, int]:
+        """Return thread-safe ``(live_batch_count, warmed_pool_count)``."""
+        with self._lock:
+            return len(self._live), self._warmed_count
 
     def start(self, batch_id: str, requests: Mapping[PoolKey, int]) -> None:
         """Start warming the pools for ``batch_id`` in the background."""
@@ -155,75 +181,197 @@ class WarmPools:
                 logger.warning("Could not delete %d sandbox warm pools", len(images), exc_info=True)
             for image in images:
                 del self._warmed[(image, kwargs)]
+        with self._lock:
+            self._warmed_count = len(self._warmed)
+        if self._nonblock is None:
+            nonblock = _env_truthy("VERL_SANDBOX_LOOKAHEAD_NONBLOCK", "0")
+        else:
+            nonblock = bool(self._nonblock)
         for kwargs, images in grow.items():
             try:
-                ready = self._prewarm(images, wait=True, timeout=self._timeout, **json.loads(kwargs))
+                # Allow non-blocking CRD prewarm so on_sample_end and the reconciler thread
+                # never stall on the slowest pod out of a batch.
+                ready = self._prewarm(images, wait=not nonblock, timeout=self._timeout, **json.loads(kwargs))
             except Exception:
                 logger.warning("Could not warm %d sandbox images; they will cold-start", len(images), exc_info=True)
                 continue
             for image, replicas in images.items():
                 self._warmed[(image, kwargs)] = replicas
+            with self._lock:
+                self._warmed_count = len(self._warmed)
+                live_batches = len(self._live)
+            logger.info(
+                "[SANDBOX_LOOKAHEAD] prewarmed %d images (wait=%s, total_warmed=%d, live_batches=%d)",
+                len(images),
+                not nonblock,
+                len(self._warmed),
+                live_batches,
+            )
             late = [image for image, ok in (ready or {}).items() if not ok]
             if late:
                 logger.warning("%d of %d sandbox warm pools were not ready in time", len(late), len(images))
 
 
 class LookaheadBatches:
-    """Hand out training batches whose sandboxes are warm, while the next batch's warm in the background.
+    """Hand out training batches whose sandboxes are warm, while future batches warm in the background.
 
     ``fetch`` returns the next batch and ``requests_of`` the pools it needs. Batches are trained on in the order they
     were handed out, so call :meth:`finish_oldest` once per training step, when its rollouts have been sampled: it
-    releases the pools of the oldest batch once every step that batch feeds has been sampled.
+    releases the pools of the oldest batches once every step they feed has been sampled.
     """
 
     def __init__(
-        self, fetch: Callable[[], Any], requests_of: Callable[[Any], Mapping[PoolKey, int]], pools: WarmPools
+        self,
+        fetch: Callable[[], Any],
+        requests_of: Callable[[Any], Mapping[PoolKey, int]],
+        pools: WarmPools,
+        depth: int | None = None,
+        *,
+        wait_on_prime: bool = True,
+        default_max_handed_out: int = 0,
+        exhausted_exceptions: tuple[type[BaseException], ...] = (StopIteration,),
     ) -> None:
         self._fetch = fetch
         self._requests_of = requests_of
         self._pools = pools
+        self._wait_on_prime = wait_on_prime
+        self._default_max_handed_out = max(0, int(default_max_handed_out))
+        self._exhausted_exceptions = exhausted_exceptions
         self._count = 0
-        self._ahead: tuple[str, Any] | None = None
+        if depth is None:
+            raw_depth = os.getenv("VERL_SANDBOX_LOOKAHEAD_DEPTH", "1").strip()
+            depth = max(1, int(raw_depth or "1"))
+        self._depth = max(1, int(depth))
+        self._ahead_queue: collections.deque[tuple[str, Any]] = collections.deque()
         self._handed_out: collections.deque[list[Any]] = collections.deque()  # [batch id, training steps left]
+        self._fuse_evictions = 0
+        self._step_calls = 0
+        logger.info(
+            "[SANDBOX_LOOKAHEAD] LookaheadBatches initialized "
+            "(depth=%d, nonblock=%s, wait_on_prime=%s, frac=%s, max_handed_out=%d)",
+            self._depth,
+            os.getenv("VERL_SANDBOX_LOOKAHEAD_NONBLOCK") or ("1" if getattr(pools, "_nonblock", False) else "0"),
+            self._wait_on_prime,
+            os.getenv("VERL_SANDBOX_LOOKAHEAD_FRAC_ACCOUNTING") or "0",
+            self._max_handed_out(),
+        )
 
     def _fetch_ahead(self) -> None:
         self._count += 1
         batch_id = f"train_{self._count}"
         batch = self._fetch()
         self._pools.start(batch_id, self._requests_of(batch))
-        self._ahead = (batch_id, batch)
+        self._ahead_queue.append((batch_id, batch))
+
+    def _fill_ahead(self) -> None:
+        while len(self._ahead_queue) < self._depth:
+            try:
+                self._fetch_ahead()
+            except self._exhausted_exceptions:
+                break
 
     def prime(self) -> None:
-        """Fetch the first batch and wait until its sandboxes are warm."""
-        if self._ahead is None:
+        """Fetch the first batch (preserving warmup prompt order) and optionally wait for its prewarm call."""
+        if not self._ahead_queue:
             self._fetch_ahead()
-        self._pools.wait(self._ahead[0])
+        if self._wait_on_prime:
+            self._pools.wait(self._ahead_queue[0][0])
+
+    def _max_handed_out(self) -> int:
+        raw = os.getenv("VERL_SANDBOX_MAX_HANDED_OUT", "").strip()
+        if not raw:
+            val = self._default_max_handed_out
+        else:
+            val = int(raw)
+        return val if val <= 0 else max(2, val)
+
+    def _evict_overflow_handed_out(self) -> None:
+        """High-water safety fuse capping live handed-out batches."""
+        max_handed = self._max_handed_out()
+        if max_handed <= 0:
+            return
+        while len(self._handed_out) > max_handed:
+            evicted = self._handed_out.popleft()
+            self._fuse_evictions += 1
+            logger.warning(
+                "[SANDBOX_LOOKAHEAD_FUSE] Evicting overflow batch %s "
+                "(steps_left=%.3f, cap=%d, handed_out_remaining=%d, total_evictions=%d)",
+                evicted[0],
+                float(evicted[1]),
+                max_handed,
+                len(self._handed_out),
+                self._fuse_evictions,
+            )
+            self._pools.finish(evicted[0])
+
+    def _log_step_state(self, mode: str) -> None:
+        live_batches, warmed_pools = self._pools.stats()
+        steps_left = sum(float(e[1]) for e in self._handed_out)
+        logger.info(
+            "[SANDBOX_LOOKAHEAD_STATS] step=%d mode=%s handed_out=%d (steps_left=%.3f) "
+            "ahead=%d live_batches=%d warmed_pools=%d fuse_evictions=%d",
+            self._step_calls,
+            mode,
+            len(self._handed_out),
+            steps_left,
+            len(self._ahead_queue),
+            live_batches,
+            warmed_pools,
+            self._fuse_evictions,
+        )
 
     def next_batch(self) -> Any:
-        """Return the batch that was warmed ahead and start warming the one after it."""
+        """Return the oldest warmed batch and refill the lookahead queue to depth."""
         self.prime()
-        batch_id, batch = self._ahead
+        batch_id, batch = self._ahead_queue.popleft()
         self._handed_out.append([batch_id, 1.0])
-        self._fetch_ahead()
+        self._evict_overflow_handed_out()
+        self._fill_ahead()
         return batch
 
     def warm_now(self, batch: Any, steps: float) -> None:
         """Warm a batch that was fetched outside the lookahead and feeds ``steps`` training steps.
 
-        The async trainer fetches its warm-up batches this way, as one batch several steps long.
+        The async trainer fetches its warm-up batches and stale-drop refills this way.
+        After registering it (preserving exact prompt order), fill the lookahead queue to depth.
         """
         self._count += 1
         batch_id = f"extra_{self._count}"
         self._pools.start(batch_id, self._requests_of(batch))
+        self._handed_out.append([batch_id, float(steps)])
+        self._evict_overflow_handed_out()
+        self._fill_ahead()
         self._pools.wait(batch_id)
-        self._handed_out.append([batch_id, steps])
 
     def finish_oldest(self) -> None:
-        """Count one sampled training step against the oldest batch handed out; release its pools when it is used up."""
+        """Consume one sampled training step from ``_handed_out`` and release finished batches."""
+        self._step_calls += 1
+        self._evict_overflow_handed_out()
         if not self._handed_out:
+            self._log_step_state("empty")
             return
-        oldest = self._handed_out[0]
-        oldest[1] -= 1
-        if oldest[1] <= 0:
-            self._handed_out.popleft()
-            self._pools.finish(oldest[0])
+
+        if not _env_truthy("VERL_SANDBOX_LOOKAHEAD_FRAC_ACCOUNTING", "0"):
+            # Stock integer-step behavior when fractional accounting is not enabled.
+            oldest = self._handed_out[0]
+            oldest[1] -= 1
+            if oldest[1] <= 0:
+                self._handed_out.popleft()
+                self._pools.finish(oldest[0])
+            self._log_step_state("legacy")
+            return
+
+        # Fractional-step accounting: consume exactly 1.0 step across handed-out entries so
+        # fractional stale-drop refills (k / train_batch_size < 1.0) never consume a full step.
+        remaining = 1.0
+        while remaining > _STEP_EPS and self._handed_out:
+            oldest = self._handed_out[0]
+            entry_steps = float(oldest[1])
+            if entry_steps <= remaining + _STEP_EPS:
+                remaining -= max(0.0, entry_steps)
+                self._handed_out.popleft()
+                self._pools.finish(oldest[0])
+            else:
+                oldest[1] = entry_steps - remaining
+                remaining = 0.0
+        self._log_step_state("frac")

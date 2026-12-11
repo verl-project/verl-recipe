@@ -211,8 +211,11 @@ AGENT_OVERRIDES=(
   "reward.custom_reward_function.path=pkg://uni_agent.framework.task_runner"
   "reward.custom_reward_function.name=score_from_runner_result"
 )
-# Only forward optional sandbox/node-selector env vars when set, so unset vars do not arrive as "".
-for _opt_var in SANDBOX_NAMESPACE SANDBOX_RUN_ID NODE_SELECTOR_KEY NODE_SELECTOR_VAL; do
+# Only forward optional sandbox/lookahead/node-selector env vars when set, so unset vars do not arrive as "".
+for _opt_var in \
+  VERL_SANDBOX_LOOKAHEAD_NONBLOCK VERL_SANDBOX_LOOKAHEAD_DEPTH \
+  VERL_SANDBOX_MAX_HANDED_OUT VERL_SANDBOX_LOOKAHEAD_FRAC_ACCOUNTING \
+  SANDBOX_NAMESPACE SANDBOX_RUN_ID NODE_SELECTOR_KEY NODE_SELECTOR_VAL; do
   if [[ "${!_opt_var:-}" == *"'"* ]]; then
     echo "ERROR: ${_opt_var} must not contain a single quote (it is passed as a quoted Hydra override)." >&2
     exit 1
@@ -221,6 +224,16 @@ for _opt_var in SANDBOX_NAMESPACE SANDBOX_RUN_ID NODE_SELECTOR_KEY NODE_SELECTOR
     AGENT_OVERRIDES+=("++ray_kwargs.ray_init.runtime_env.env_vars.${_opt_var}='${!_opt_var}'")
   fi
 done
+# Opt-in dataloader-side sandbox lookahead for verl#8978+ StreamingDataloader (set =1 to enable).
+# Requires verl#8978+ (older verl does not define StreamingDataloaderAsync). On verl#8978+, trainer-side lookahead
+# is disabled unless VERL_SANDBOX_LOOKAHEAD_CUSTOM_SAMPLER=1 is set.
+_custom_sampler="${VERL_SANDBOX_LOOKAHEAD_CUSTOM_SAMPLER:-}"
+if [[ "${_custom_sampler,,}" =~ ^(1|true|yes)$ ]]; then
+  AGENT_OVERRIDES+=(
+    "++trainer.v1.sampler.custom_sampler.path=pkg://${DEEPSWE_MODULE}"
+    "++trainer.v1.sampler.custom_sampler.name=DeepSWEStreamingDataloaderAsync"
+  )
+fi
 
 OPTIMIZATION_OVERRIDES=(
   "++ray_kwargs.ray_init.runtime_env.env_vars.TPU_MOE_SKIP_PADDED_TOKENS='${TPU_MOE_SKIP_PADDED_TOKENS}'"
