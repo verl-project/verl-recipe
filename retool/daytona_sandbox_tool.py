@@ -44,17 +44,47 @@ def _build_code_interpreter_schema() -> OpenAIFunctionToolSchema:
     )
 
 
-def _load_async_daytona_sdk():
-    """Import the async Daytona SDK lazily so the backend stays optional."""
-    try:
-        from daytona import AsyncDaytona, CreateSandboxFromSnapshotParams, DaytonaConfig
-    except ImportError as exc:
-        raise ImportError(
-            "CustomDaytonaSandboxTool requires the optional 'daytona' dependency. "
-            "Install it with `pip install daytona`."
-        ) from exc
+def _load_async_daytona_sdk(api_version: str):
+    """Import the async Daytona SDK lazily so the backend stays optional.
 
-    return AsyncDaytona, DaytonaConfig, CreateSandboxFromSnapshotParams
+    Returns the root client class, its config class, the v0 create-params class (None for v2) and
+    the SDK 2.x namespace to select on the root client (None for SDK 0.x, whose root is the v0 client).
+    """
+    v0_hint = "`pip install 'daytona>=0.210,<1'` or `pip install 'daytona[v0-sdk]>=2,<3'`"
+    v2_hint = "Daytona SDK 2.12+: `pip install 'daytona>=2.12,<3'`"
+    try:
+        from daytona import AsyncDaytona, DaytonaConfig
+    except ImportError as exc:
+        hint = v2_hint if api_version == "v2" else v0_hint
+        raise ImportError(f"api_version={api_version!r} requires {hint}.") from exc
+
+    if api_version == "v2":
+        try:
+            from daytona.v2 import AsyncSandbox
+        except ImportError as exc:
+            raise ImportError(f"api_version='v2' requires {v2_hint}.") from exc
+        if not hasattr(AsyncSandbox, "run_code"):
+            raise ImportError(f"api_version='v2' requires {v2_hint}; this v2 sandbox has no run_code.")
+        return AsyncDaytona, DaytonaConfig, None, "v2"
+
+    try:  # SDK 0.x: the root client is the v0 client.
+        from daytona import CreateSandboxFromSnapshotParams
+    except ImportError:
+        try:  # SDK 2.x serves v0 through `AsyncDaytona().v0` and the "v0-sdk" extra.
+            from daytona.v0 import CreateSandboxFromSnapshotParams
+        except ImportError as exc:
+            raise ImportError(f"api_version='v0' requires {v0_hint}.") from exc
+        return AsyncDaytona, DaytonaConfig, CreateSandboxFromSnapshotParams, "v0"
+    return AsyncDaytona, DaytonaConfig, CreateSandboxFromSnapshotParams, None
+
+
+def _check_sdk2_endpoint(api_version: str, config: dict[str, Any]) -> None:
+    """Fail instead of letting SDK 2.x silently ignore a custom endpoint and connect to Daytona Cloud."""
+    selected = f"DAYTONA_{api_version.upper()}_API_URL"
+    if config.get("api_url"):
+        raise ValueError(f"Daytona SDK 2.x ignores the api_url config; set {selected} instead.")
+    if os.getenv("DAYTONA_API_URL") and not os.getenv(selected):
+        raise ValueError(f"Daytona SDK 2.x ignores DAYTONA_API_URL; set {selected} to choose the endpoint.")
 
 
 def _resolve_daytona_auth(config: dict[str, Any]) -> dict[str, str]:
@@ -91,15 +121,24 @@ def _normalize_code(code: str) -> str:
 
 
 class CustomDaytonaSandboxTool(BaseTool):
-    """Execute Python code inside one Daytona sandbox per rollout trajectory."""
+    """Execute Python code in a Daytona sandbox per tool instance (verl's ToolAgentLoop makes one per call).
+
+    ``api_version`` selects the Daytona service: ``v0`` (default) or ``v2`` (Daytona RLP v2).
+    """
 
     def __init__(self, config: dict, tool_schema: OpenAIFunctionToolSchema | None):
         tool_schema = tool_schema or _build_code_interpreter_schema()
         super().__init__(config, tool_schema)
 
-        AsyncDaytona, DaytonaConfig, CreateSandboxFromSnapshotParams = _load_async_daytona_sdk()
+        self._api_version = config.get("api_version", "v0")
+        if self._api_version not in ("v0", "v2"):
+            raise ValueError(f"api_version must be 'v0' or 'v2', got {self._api_version!r}")
+        AsyncDaytona, DaytonaConfig, self._create_sandbox_params_cls, namespace = _load_async_daytona_sdk(
+            self._api_version
+        )
+        if namespace is not None:
+            _check_sdk2_endpoint(namespace, config)
         auth_config = _resolve_daytona_auth(config)
-        self._create_sandbox_params_cls = CreateSandboxFromSnapshotParams
 
         resolved_config = {**config, **auth_config}
         client_config = {}
@@ -108,7 +147,8 @@ class CustomDaytonaSandboxTool(BaseTool):
             if value is not None:
                 client_config[key] = value
 
-        self._daytona = AsyncDaytona(DaytonaConfig(**client_config)) if client_config else AsyncDaytona()
+        self._root = AsyncDaytona(DaytonaConfig(**client_config)) if client_config else AsyncDaytona()
+        self._daytona = getattr(self._root, namespace) if namespace else self._root
         self._sandboxes: dict[str, Any] = {}
         self._instance_dict: dict[str, dict] = {}
 
@@ -121,6 +161,11 @@ class CustomDaytonaSandboxTool(BaseTool):
         self._name_prefix = config.get("name_prefix", "verl-daytona")
         self._base_labels = dict(config.get("labels") or {})
         self._snapshot = config.get("snapshot")
+        self._image = config.get("image")
+        if self._api_version == "v2" and self._snapshot:
+            raise ValueError("api_version='v2' takes an `image`, not a `snapshot`")
+        if self._api_version == "v0" and self._image:
+            raise ValueError("api_version='v0' takes a `snapshot`, not an `image`")
         self._language = config.get("language", "python")
         self._env_vars = dict(config.get("env_vars") or {})
         self._semaphore = asyncio.Semaphore(self.rate_limit) if config.get("enable_global_rate_limit", True) else None
@@ -140,7 +185,7 @@ class CustomDaytonaSandboxTool(BaseTool):
             return await coro
 
     async def create(self, instance_id: str | None = None, **kwargs) -> tuple[str, ToolResponse]:
-        """Create a Daytona sandbox for one rollout trajectory."""
+        """Create a Daytona sandbox for one tool instance."""
         if instance_id is None:
             instance_id = str(uuid4())
 
@@ -151,20 +196,57 @@ class CustomDaytonaSandboxTool(BaseTool):
             "tool": self.name,
             "instance_id": instance_id,
         }
-        params = self._create_sandbox_params_cls(
-            name=f"{self._name_prefix}-{instance_id[:8]}",
-            language=self._language,
-            snapshot=self._snapshot,
-            env_vars=self._env_vars or None,
-            labels=labels,
-            auto_stop_interval=self._auto_stop_interval,
-            auto_delete_interval=self._auto_delete_interval,
-        )
-
-        sandbox = await self._rate_limited(self._daytona.create(params, timeout=self._create_timeout))
+        name = f"{self._name_prefix}-{instance_id[:8]}"
+        if self._api_version == "v2":
+            sandbox = await self._rate_limited(self._create_v2(instance_id, name, labels))
+        else:
+            params = self._create_sandbox_params_cls(
+                name=name,
+                language=self._language,
+                snapshot=self._snapshot,
+                env_vars=self._env_vars or None,
+                labels=labels,
+                auto_stop_interval=self._auto_stop_interval,
+                auto_delete_interval=self._auto_delete_interval,
+            )
+            sandbox = await self._rate_limited(self._daytona.create(params, timeout=self._create_timeout))
         self._sandboxes[instance_id] = sandbox
         self._instance_dict[instance_id] = {"reward": []}
         return instance_id, ToolResponse()
+
+    async def _create_v2(self, instance_id: str, name: str, labels: dict[str, str]):
+        """Create a started v2 sandbox, deleting whatever a failed or unfinished create left behind."""
+        idle_seconds = int(self._auto_stop_interval * 60)
+        lifecycle = {"idle_expiry_seconds": idle_seconds, "on_idle_timeout": "delete"} if idle_seconds else None
+        try:
+            sandbox = await self._daytona.create(
+                self._image,
+                name=name,
+                env=self._env_vars or None,
+                labels=labels,
+                **({"lifecycle_policy": lifecycle} if lifecycle else {}),
+                # The full instance id, not the name-derived key, so short-name collisions never share a sandbox.
+                idempotency_key=instance_id,
+                wait_seconds=int(self._create_timeout),
+            )
+        except BaseException:
+            # The request can fail or be cancelled after the API committed the sandbox.
+            await asyncio.shield(self._delete_v2_instance(instance_id))
+            raise
+        # v2 create returns instead of raising when its wait ends early or the sandbox errors.
+        if sandbox.state != "started":
+            await sandbox.delete(timeout=self._delete_timeout)
+            raise RuntimeError(f"Daytona v2 sandbox {sandbox.id} is {sandbox.state!r}, not started: {sandbox.error}")
+        return sandbox
+
+    async def _delete_v2_instance(self, instance_id: str) -> None:
+        """Best-effort delete of v2 sandboxes labelled with this instance id; idle expiry is the backstop."""
+        try:
+            page = await self._daytona.search(labels={"framework": "verl", "instance_id": instance_id})
+            for sandbox in page.items:
+                await sandbox.delete(timeout=self._delete_timeout)
+        except Exception as exc:
+            logger.warning("Could not clean up Daytona v2 sandboxes for instance %s: %s", instance_id, exc)
 
     @rollout_trace_op
     async def execute(self, instance_id: str, parameters: dict[str, Any], **kwargs) -> tuple[ToolResponse, float, dict]:
@@ -185,9 +267,14 @@ class CustomDaytonaSandboxTool(BaseTool):
             raise ValueError("envs must be a dictionary of string environment variables")
 
         sandbox = self._sandboxes[instance_id]
-        result = await self._rate_limited(sandbox.code_interpreter.run_code(code, timeout=timeout, envs=envs))
+        if self._api_version == "v2":
+            result = await self._rate_limited(sandbox.run_code(code, language="python", timeout=timeout, env=envs))
+            stdout, stderr = result.logs.stdout, result.logs.stderr
+        else:
+            result = await self._rate_limited(sandbox.code_interpreter.run_code(code, timeout=timeout, envs=envs))
+            stdout, stderr = result.stdout, result.stderr
 
-        output = result.stdout + result.stderr
+        output = stdout + stderr
         if result.error is not None:
             error_text = f"{result.error.name}: {result.error.value}"
             if result.error.traceback:
@@ -197,8 +284,9 @@ class CustomDaytonaSandboxTool(BaseTool):
         self._instance_dict[instance_id]["reward"].append(output)
         metrics = {
             "sandbox_id": sandbox.id,
-            "stdout_chars": len(result.stdout),
-            "stderr_chars": len(result.stderr),
+            "daytona_api_version": self._api_version,
+            "stdout_chars": len(stdout),
+            "stderr_chars": len(stderr),
             "had_error": result.error is not None,
             "error_name": None if result.error is None else result.error.name,
         }
@@ -216,4 +304,4 @@ class CustomDaytonaSandboxTool(BaseTool):
 
     async def close(self) -> None:
         """Close the underlying Daytona client."""
-        await self._daytona.close()
+        await self._root.close()
