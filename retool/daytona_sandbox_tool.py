@@ -83,8 +83,8 @@ def _check_sdk2_endpoint(api_version: str, config: dict[str, Any]) -> None:
     selected = f"DAYTONA_{api_version.upper()}_API_URL"
     if config.get("api_url"):
         raise ValueError(f"Daytona SDK 2.x ignores the api_url config; set {selected} instead.")
-    if selected in os.environ and not os.environ[selected].strip():
-        raise ValueError(f"{selected} is set but empty.")
+    if selected in os.environ and not os.environ[selected].strip().rstrip("/"):  # the SDK's test for unset
+        raise ValueError(f"{selected} is set but empty, so the SDK would use Daytona Cloud.")
     for legacy in ("DAYTONA_API_URL", "DAYTONA_SERVER_URL"):
         if os.getenv(legacy, "").strip() and selected not in os.environ:
             raise ValueError(f"Daytona SDK 2.x ignores {legacy}; set {selected} to choose the endpoint.")
@@ -219,6 +219,8 @@ class CustomDaytonaSandboxTool(BaseTool):
 
     async def _create_v2(self, instance_id: str, name: str, labels: dict[str, str]):
         """Create a started v2 sandbox, deleting whatever a failed or unfinished create left behind."""
+        from daytona.v2 import SandboxCreateConnectionError, SandboxCreateRequestTimeoutError
+
         idle_seconds = int(self._auto_stop_interval * 60)
         lifecycle = {"idle_expiry_seconds": idle_seconds, "on_idle_timeout": "delete"} if idle_seconds else None
         create_args = {
@@ -232,14 +234,15 @@ class CustomDaytonaSandboxTool(BaseTool):
         }
         try:
             sandbox = await self._daytona.create(self._image, **create_args)
-        except BaseException:
-            # The request can fail or be cancelled after the API committed the sandbox.
+        except (SandboxCreateRequestTimeoutError, SandboxCreateConnectionError, asyncio.CancelledError):
+            # These can end after the API committed the sandbox; any other error is a definite refusal,
+            # and replaying it could create a sandbox that was never there.
             await asyncio.shield(self._delete_v2_committed(create_args))
             raise
         # v2 create returns instead of raising when its wait ends early or the sandbox errors.
         if sandbox.state != "started":
             failure = f"Daytona v2 sandbox {sandbox.id} is {sandbox.state!r}, not started: {sandbox.error}"
-            await asyncio.shield(sandbox.delete(timeout=self._delete_timeout))
+            await self._delete_quietly(sandbox)
             raise RuntimeError(failure)
         return sandbox
 
@@ -278,14 +281,14 @@ class CustomDaytonaSandboxTool(BaseTool):
             result = await self._rate_limited(sandbox.run_code(code, language="python", timeout=timeout, env=envs))
             stdout, stderr = result.logs.stdout, result.logs.stderr
             ended_early = result.process.reason != "exited"
-            if ended_early:  # The output may be partial even without a Python error.
-                stderr = f"{stderr.rstrip()}\nExecution ended early: {result.process.reason}".lstrip()
         else:
             result = await self._rate_limited(sandbox.code_interpreter.run_code(code, timeout=timeout, envs=envs))
             stdout, stderr = result.stdout, result.stderr
             ended_early = False
 
         output = stdout + stderr
+        if ended_early:  # The output may be partial even without a Python error.
+            output = f"{output.rstrip()}\nExecution ended early: {result.process.reason}".lstrip()
         if result.error is not None:
             error_text = f"{result.error.name}: {result.error.value}"
             traceback = result.error.traceback
@@ -314,8 +317,16 @@ class CustomDaytonaSandboxTool(BaseTool):
         """Delete the Daytona sandbox and clean up local state."""
         sandbox = self._sandboxes.pop(instance_id)
         self._instance_dict.pop(instance_id, None)
-        # Shielded so a cancelled rollout still finishes deleting the sandbox.
-        await asyncio.shield(self._rate_limited(sandbox.delete(timeout=self._delete_timeout)))
+        await self._delete_quietly(sandbox, rate_limited=True)
+
+    async def _delete_quietly(self, sandbox, rate_limited: bool = False) -> None:
+        """Delete a sandbox even if the caller is cancelled. A failure is logged, not raised: verl awaits
+        ``release`` outside its tool-error handling, and the sandbox's auto-delete is the backstop."""
+        delete = sandbox.delete(timeout=self._delete_timeout)
+        try:
+            await asyncio.shield(self._rate_limited(delete) if rate_limited else delete)
+        except Exception as exc:
+            logger.warning("Could not delete Daytona sandbox %s: %s", sandbox.id, exc)
 
     async def close(self) -> None:
         """Close the underlying Daytona client."""

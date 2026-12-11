@@ -34,14 +34,16 @@ def bind(real, *args, **kwargs):
 class FakeSandbox:
     """A sandbox whose methods bind to the real SDK sandbox class of the selected service."""
 
-    def __init__(self, real_cls, state="started", sandbox_id="sb-1", reason="exited", error=None):
+    def __init__(self, real_cls, state="started", sandbox_id="sb-1", reason="exited", error=None, delete_error=None):
         self.real_cls, self.state, self.id, self.error = real_cls, state, sandbox_id, None
-        self.process, self.run_error = SimpleNamespace(reason=reason), error
+        self.process, self.run_error, self.delete_error = SimpleNamespace(reason=reason), error, delete_error
         self.calls = []
 
     async def delete(self, **kwargs):
         bind(self.real_cls.delete, **kwargs)
         self.calls.append(("delete", kwargs))
+        if self.delete_error is not None:
+            raise self.delete_error
         self.state, self.error = "destroyed", None  # as the SDK's _observe_destroyed does
 
     async def run_code(self, code, **kwargs):  # v2 surface
@@ -117,11 +119,12 @@ def test_v2_create_execute_release_round_trip(monkeypatch):
 
 
 @needs_sdk2
-def test_v2_unstarted_sandbox_is_deleted_and_raises(monkeypatch):
+@pytest.mark.parametrize("delete_error", [None, TimeoutError("delete timed out")])
+def test_v2_unstarted_sandbox_is_deleted_and_raises(monkeypatch, delete_error):
     from daytona.v2 import AsyncSandbox
 
     tool = make_tool(api_version="v2")
-    sandbox = FakeSandbox(AsyncSandbox, state="error")
+    sandbox = FakeSandbox(AsyncSandbox, state="error", delete_error=delete_error)
     sandbox.error = "image pull failed"
     patch_v2(monkeypatch, tool, sandbox=sandbox)
     with pytest.raises(RuntimeError, match="sb-1 is 'error', not started: image pull failed"):
@@ -131,11 +134,42 @@ def test_v2_unstarted_sandbox_is_deleted_and_raises(monkeypatch):
 
 
 @needs_sdk2
-@pytest.mark.parametrize("error", ["request_timeout", "cancelled"])
-def test_v2_failed_or_cancelled_create_deletes_committed_sandbox(monkeypatch, error):
-    from daytona.v2 import SandboxCreateRequestTimeoutError
+def test_v2_refused_create_is_not_replayed(monkeypatch):
+    from daytona.v2 import LimitExceededError
 
-    exc = SandboxCreateRequestTimeoutError("key") if error == "request_timeout" else asyncio.CancelledError()
+    tool = make_tool(api_version="v2")
+    sandbox, seen = patch_v2(monkeypatch, tool, create_error=LimitExceededError("max_concurrent_sandboxes"))
+    with pytest.raises(LimitExceededError):
+        asyncio.run(tool.create())
+    assert len(seen["create"]) == 1 and sandbox.calls == []
+
+
+@needs_sdk2
+def test_failed_release_delete_is_logged_not_raised(monkeypatch, caplog):
+    from daytona.v2 import AsyncSandbox
+
+    tool = make_tool(api_version="v2")
+    patch_v2(monkeypatch, tool, sandbox=FakeSandbox(AsyncSandbox, delete_error=TimeoutError("delete timed out")))
+
+    async def run():
+        instance_id, _ = await tool.create()
+        await tool.release(instance_id)
+
+    asyncio.run(run())
+    assert "Could not delete Daytona sandbox sb-1: delete timed out" in caplog.text
+    assert tool._sandboxes == {} and tool._instance_dict == {}
+
+
+@needs_sdk2
+@pytest.mark.parametrize("error", ["request_timeout", "connection", "cancelled"])
+def test_v2_failed_or_cancelled_create_deletes_committed_sandbox(monkeypatch, error):
+    from daytona.v2 import SandboxCreateConnectionError, SandboxCreateRequestTimeoutError
+
+    exc = {
+        "request_timeout": SandboxCreateRequestTimeoutError("key"),
+        "connection": SandboxCreateConnectionError("key", "reset"),
+        "cancelled": asyncio.CancelledError(),
+    }[error]
     tool = make_tool(api_version="v2")
     committed, seen = patch_v2(monkeypatch, tool, create_error=exc)
     with pytest.raises(type(exc)):
@@ -167,7 +201,7 @@ def test_v2_execute_reports_early_end_and_traceback(monkeypatch, reason, error, 
 
     response, _, metrics = asyncio.run(run())
     assert response.text == expected
-    assert metrics["had_error"]
+    assert metrics["had_error"] and metrics["stderr_chars"] == 0
 
 
 @needs_sdk2
@@ -207,6 +241,7 @@ def test_cancelled_release_still_deletes(monkeypatch):
         ({"api_version": "v2"}, {"DAYTONA_API_URL": "https://staging.example"}, "set DAYTONA_V2_API_URL"),
         ({"api_version": "v2"}, {"DAYTONA_SERVER_URL": "https://staging.example"}, "ignores DAYTONA_SERVER_URL"),
         ({"api_version": "v2"}, {"DAYTONA_V2_API_URL": " "}, "DAYTONA_V2_API_URL is set but empty"),
+        ({"api_version": "v2"}, {"DAYTONA_V2_API_URL": "/"}, "DAYTONA_V2_API_URL is set but empty"),
         ({"api_version": "v0", "image": "i"}, {}, "takes a `snapshot`"),
     ],
 )
