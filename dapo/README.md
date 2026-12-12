@@ -38,6 +38,39 @@ export RUNTIME_ENV="./recipe/dapo/runtime_env.yaml" # This sets environment vari
 bash recipe/dapo/run_dapo_qwen2.5_32b.sh # or other scripts
 ```
 
+### TPU v7x Quickstart (`Qwen3.5-35B-A3B-Base`, 8K Reasoning)
+
+The TPU recipe ([`run_dapo_qwen3_5_35b_base_tpu.sh`](./run_dapo_qwen3_5_35b_base_tpu.sh)) reuses this directory's `DAPO-Math-17k` dataset and `math_dapo` verifier together with upstream `verl`'s TPU V1 separate-async launcher (`examples/tpu/grpo/run_qwen3_5_torchtitan.sh`, TorchTitan `TpuGraphTrainer` + vLLM-TorchTPU rollout + `tpu-sync`). All required PRs are merged upstream (zero local patches). Exact verified revisions used for the 3-seed runs below:
+
+| Component | Verified revision / version | Notes |
+|---|---|---|
+| `verl` | `03b3027d23` | Verified only on `03b3027d23` (pre-`verl#8855`, includes `verl#8203` `max_outstanding_batches`); `verl` `main` containing `#8855` with `verl-hardware-plugin@6ed3a4e699` has not been validated |
+| `verl-hardware-plugin` | `6ed3a4e699` | Includes `#200`, `#201`, `#202`, `#204`, `#220`, `#222` (typed `engine_kwargs.tpu.*`), `#223`, `#224`, and `#236` |
+| `google-pytorch/torchtitan` | `cd319b1491` | Includes `#272`, `#273`, `#281`, `#282`, `#283`, `#289`, and `#308` (pre-`#353`) |
+| `vLLM` / `vllm-torchtpu` | `0.34.0` / `4b8c3cb32a` | Includes `vllm-project/vllm-torchtpu#3648` (fused MoE decode) and `#3735` (native `async_scheduling=True` fix) |
+| Core TPU runtime | `torch==2.13.0`, `torch-tpu==0.2.0`, `jax==0.12.0.1`, `libtpu==0.0.51`, `tokamax==0.0.19.dev20261205`, `tpu-sync-torch==0.1.1`, `TransferQueue==0.1.12` | `tokamax>=0.0.19.dev20261205` provides `tokamax.ops.gated_delta_net` |
+
+> **Algorithm scope & why V1 `main_ppo` instead of `dapo/main_dapo.py`:** `main_dapo.py` subclasses the legacy V0 synchronous/hybrid `RayPPOTrainer`, whereas TPU v7x MoE training uses V1 separate-async overlap (`trainer.v1.trainer_mode=separate_async`) with TorchTitan `TpuGraphTrainer` (`split=1`) and `tpu-sync`. The reported 3-seed TPU results below (`66.3%` FP8 / `67.5%` BF16 `AIME24+25` pooled across steps `160/180/200`) come from **DAPO-Math-17k data + `math_dapo` verifier + zero KL + `token-mean` loss + off-policy `bypass-REINFORCE` with token TIS (`3.0`)** (`watermark_batches=2`, `max_outstanding_batches=4`, `max_off_policy_threshold=6`, `wait` strategy), rather than full DAPO: in the default `BYPASS_LOSS_TYPE=reinforce` mode, no PPO clipping runs (so Clip-Higher `0.2`/`0.28` and `CLIP_RATIO_C` only take effect if you switch to `BYPASS_LOSS_TYPE=ppo_clip` or `BYPASS_MODE=False`), and dynamic sampling (`ENABLE_FILTER_GROUPS=True`, using V1's `algorithm.filter_groups.max_inflight_gen_batches`) is off by default and **experimental / unverified under `separate_async`**. Both `BYPASS_MODE=False` and `ENABLE_FILTER_GROUPS=True` were not validated in the reported 3-seed runs. Setting `MAX_OUTSTANDING_BATCHES=2` lowers realized staleness (`1.45` vs. `2.88` in FP8), but was tested on `n=1` (`33.99 s/step`, `+41%` slower) with no measured KL (`0.0013` vs. `0.0013`) or AIME gain — only use it if you strictly require staleness `< 2.0`.
+
+1. Prepare the deduplicated training dataset and 3-set evaluation suite (`17,398` unique train prompts + `AIME25×16`, `AIME24×16`, `MATH-500`) on shared storage (`${RAY_DATA_HOME:-/data}`) to reproduce the table below:
+   ```bash
+   python3 dapo/prepare_dapo_eval_data.py --download --out-data-dir "${RAY_DATA_HOME:-/data}/data"
+   ```
+   *(Minimal smoke-test alternative only: `VERL_HOME="${RAY_DATA_HOME:-/data}" bash dapo/prepare_dapo_data.sh` downloads the raw 1.79M-row duplicated `dapo-math-17k.parquet` + `aime-2024.parquet`; launch with `TRAIN_FILE=${RAY_DATA_HOME}/data/dapo-math-17k.parquet TEST_FILE=${RAY_DATA_HOME}/data/aime-2024.parquet VAL_FILES=""`. That smoke path will not reproduce the deduplicated 3-set benchmark table below.)*
+
+2. Stage a text-only `Qwen/Qwen3.5-35B-A3B-Base` checkpoint (`Qwen3_5MoeForCausalLM`, without the vision encoder — see upstream [`verl/examples/tpu/grpo/README.md`](https://github.com/verl-project/verl/blob/main/examples/tpu/grpo/README.md#7-qwen35-on-tpu-v7x)) at `${MODEL_PATH}` and launch from a `verl` checkout (32 TPU v7x chips = 64 TensorCores: `8T` `2×8` trainer + `24R` `6×8` rollout). On GKE clusters where the Ray head pod has no allocatable CPU, set `TQ_REQUIRED_NODE_RESOURCE=TPU`:
+
+```bash
+export VERL_ROOT=/path/to/verl
+export RAY_DATA_HOME=/data
+export MODEL_PATH="${RAY_DATA_HOME}/assets/hf/Qwen3.5-35B-A3B-Base-text"
+
+# Default: 8T+24R TpuGraphTrainer (split=1) + FP8 MoE rollout + fused_moe_decode + async_scheduling
+# Uses deduplicated train_base.parquet + [aime25, aime24, math500] from step 1.
+# Set ROLLOUT_FP8_MOE=False for the matched BF16 rollout control arm.
+TQ_REQUIRED_NODE_RESOURCE=TPU bash dapo/run_dapo_qwen3_5_35b_base_tpu.sh
+```
+
 ## Reproduction Runs
 
 | Setup                                        | AIME 2024 Acc. | Hardware  | Image                                                                | Commit                                                                                       | Environment Variables                                                                                                             | Training Script                                                                                                                                             | Training Record                                                                           |
@@ -45,6 +78,8 @@ bash recipe/dapo/run_dapo_qwen2.5_32b.sh # or other scripts
 | DAPO                                         | 52%            | 16x8xH800 | `hiyouga/verl:ngc-th2.6.0-cu126-vllm0.8.3-flashinfer0.2.2-cxx11abi0` | [`4f80e4`](https://github.com/volcengine/verl/tree/4f80e465c2ec79ab9c3c30ec74b9745de61d0490) | [runtime_env.yaml](https://github.com/volcengine/verl/blob/4f80e465c2ec79ab9c3c30ec74b9745de61d0490/recipe/dapo/runtime_env.yaml) | [run_dapo_qwen2.5_32b.sh](https://github.com/volcengine/verl/blob/4f80e465c2ec79ab9c3c30ec74b9745de61d0490/recipe/dapo/run_dapo_qwen2.5_32b.sh)             | [W&B](https://wandb.ai/verl-org/DAPO%20Reproduction%20on%20verl/workspace?nw=wmb4qxfht0n) |
 | DAPO w/o Dynamic Sampling                    | 50%            | 16x8xH800 | `hiyouga/verl:ngc-th2.6.0-cu126-vllm0.8.3-flashinfer0.2.2-cxx11abi0` | [`4f80e4`](https://github.com/volcengine/verl/tree/4f80e465c2ec79ab9c3c30ec74b9745de61d0490) | [runtime_env.yaml](https://github.com/volcengine/verl/blob/4f80e465c2ec79ab9c3c30ec74b9745de61d0490/recipe/dapo/runtime_env.yaml) | [run_dapo_wo_ds_qwen2.5_32b.sh](https://github.com/volcengine/verl/blob/4f80e465c2ec79ab9c3c30ec74b9745de61d0490/recipe/dapo/run_dapo_wo_ds_qwen2.5_32b.sh) | [W&B](https://wandb.ai/verl-org/DAPO%20Reproduction%20on%20verl/workspace?nw=wmb4qxfht0n) |
 | DAPO w/o Token-level Loss & Dynamic Sampling | 44%            | 16x8xH20  | `hiyouga/verl:ngc-th2.5.1-cu120-vllm0.7.4-hotfix`                    | [`4f80e4`](https://github.com/volcengine/verl/tree/4f80e465c2ec79ab9c3c30ec74b9745de61d0490) | [runtime_env.yaml](https://github.com/volcengine/verl/blob/4f80e465c2ec79ab9c3c30ec74b9745de61d0490/recipe/dapo/runtime_env.yaml) | [run_dapo_early_qwen2.5_32b.sh](https://github.com/volcengine/verl/blob/4f80e465c2ec79ab9c3c30ec74b9745de61d0490/recipe/dapo/run_dapo_early_qwen2.5_32b.sh) | [W&B](https://wandb.ai/verl-org/DAPO%20Reproduction%20on%20verl/workspace?nw=wmb4qxfht0n) |
+| Qwen3.5-35B-A3B-Base DAPO-Math-17k 8K (FP8 MoE Rollout, 3-seed, 200 steps) | 66.3% ± 2.0% (AIME24+25 pooled 160/180/200; AIME24 70.6% / AIME25 62.0%) | 32-chip TPU v7x (8T + 24R) | `vLLM 0.34.0` + `libtpu 0.0.51` + `tokamax 0.0.19.dev20261205` + `TransferQueue 0.1.12` | `verl@03b3027d23`, `vhp@6ed3a4e699`, `torchtitan@cd319b1491`, `vllm-torchtpu@4b8c3cb32a` | `ROLLOUT_FP8_MOE=True`, `TQ_REQUIRED_NODE_RESOURCE=TPU`, `TpuGraphTrainer split=1`, `wm/mo/th=2/4/6 wait` (`23.79 ± 0.37 s/step` across-seed SD; pooled 477-step SD `6.29 s`, `80.0k tok/s`, `0/477` compile spikes) | [run_dapo_qwen3_5_35b_base_tpu.sh](./run_dapo_qwen3_5_35b_base_tpu.sh) | 3-seed verified (200 steps) |
+| Qwen3.5-35B-A3B-Base DAPO-Math-17k 8K (BF16 Rollout, 3-seed, 200 steps) | 67.5% ± 1.4% (AIME24+25 pooled 160/180/200; AIME24 72.7% / AIME25 62.3%) | 32-chip TPU v7x (8T + 24R) | `vLLM 0.34.0` + `libtpu 0.0.51` + `tokamax 0.0.19.dev20261205` + `TransferQueue 0.1.12` | `verl@03b3027d23`, `vhp@6ed3a4e699`, `torchtitan@cd319b1491`, `vllm-torchtpu@4b8c3cb32a` | `ROLLOUT_FP8_MOE=False`, `TQ_REQUIRED_NODE_RESOURCE=TPU`, `TpuGraphTrainer split=1`, `wm/mo/th=2/4/6 wait` (`30.64 ± 0.41 s/step` across-seed SD; pooled 477-step SD `3.53 s`, `60.8k tok/s`, `0/477` compile spikes) | [run_dapo_qwen3_5_35b_base_tpu.sh](./run_dapo_qwen3_5_35b_base_tpu.sh) | 3-seed verified (200 steps) |
 
 > [!IMPORTANT]
 >
