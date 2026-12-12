@@ -18,21 +18,25 @@
 #               FUSED_MOE_DECODE_KERNEL=1 cap 256, dummy weight load + tpu-sync norm parity check)
 #   - Context:  2,048 prompt + 8,192 response, 32 prompts x 16 rollouts = 512 seq/step
 #   - Overlap:  watermark_batches=2, max_outstanding_batches=4, max_off_policy_threshold=6 (wait);
-#               set MAX_OUTSTANDING_BATCHES=2 for low-staleness operation (mean staleness < 2.0)
+#               set MAX_OUTSTANDING_BATCHES=2 only if strictly targeting mean staleness < 2.0
+#               (1-seed: 33.99 s/step, +41% slower, st 1.45, with no measured KL or AIME gain)
 #   - Stability: FP32 lm_head (head_dtype=float32), fp32_logits=True, FP32 GDN state
 #               (mamba_ssm_cache_dtype=float32), bypass-REINFORCE + token TIS 3.0
 #
 # Set ROLLOUT_FP8_MOE=False to run the matched BF16 rollout control arm on the same cluster.
 # Set USE_GRAPH_TRAINER_OPT=False to fall back to eager-block TorchTitan training.
+# On GKE clusters where the Ray head has no allocatable CPU, pass TQ_REQUIRED_NODE_RESOURCE=TPU.
 #
 # Data preparation (two options):
-#   1. Quickstart (reuses existing GPU script; downloads dapo-math-17k.parquet + aime-2024.parquet):
-#        VERL_HOME="${RAY_DATA_HOME:-/data}" bash dapo/prepare_dapo_data.sh
-#   2. Full deduplicated 3-set benchmark (17,398 unique train prompts + AIME24x16, AIME25x16, MATH-500):
+#   1. Full deduplicated 3-set benchmark (default — reproduces the published AIME24+25 / MATH-500 table):
 #        python3 dapo/prepare_dapo_eval_data.py --download --out-data-dir "${RAY_DATA_HOME:-/data}/data"
-#      Then pass:
-#        TRAIN_FILE="${RAY_DATA_HOME}/data/dapo_math_17k/train_base.parquet"
-#        VAL_FILES="[${RAY_DATA_HOME}/data/dapo_eval/aime2025_x16_base.parquet,${RAY_DATA_HOME}/data/dapo_eval/aime2024_x16_base.parquet,${RAY_DATA_HOME}/data/dapo_eval/math500_base.parquet]"
+#      Produces train_base.parquet (17,398 unique train prompts) + AIME25x16, AIME24x16, MATH-500.
+#   2. Minimal smoke-test path (reuses existing GPU script; 1.79M duplicated train rows + AIME-2024 only):
+#        VERL_HOME="${RAY_DATA_HOME:-/data}" bash dapo/prepare_dapo_data.sh
+#      Then override:
+#        TRAIN_FILE="${RAY_DATA_HOME}/data/dapo-math-17k.parquet" \
+#        TEST_FILE="${RAY_DATA_HOME}/data/aime-2024.parquet" VAL_FILES="" \
+#        bash dapo/run_dapo_qwen3_5_35b_base_tpu.sh
 #
 # MODEL_PATH must be a text-only Qwen3.5 checkpoint (Qwen3_5MoeForCausalLM).
 
@@ -85,14 +89,15 @@ else
     export ACTIVATION_CHECKPOINT="${ACTIVATION_CHECKPOINT:-selective}"
 fi
 
-# Paths and run metadata (default TRAIN_FILE / TEST_FILE match dapo/prepare_dapo_data.sh).
+# Paths and run metadata (default matches dapo/prepare_dapo_eval_data.py to reproduce the published table;
+# for a minimal smoke test with dapo/prepare_dapo_data.sh, override TRAIN_FILE, TEST_FILE, and VAL_FILES="").
 export RAY_DATA_HOME="${RAY_DATA_HOME:-/data}"
 export MODEL_NAME="${MODEL_NAME:-Qwen3.5-35B-A3B-Base}"
 export MODEL_PATH="${MODEL_PATH:-${RAY_DATA_HOME}/assets/hf/${MODEL_NAME}-text}"
-export TRAIN_FILE="${TRAIN_FILE:-${RAY_DATA_HOME}/data/dapo-math-17k.parquet}"
-export TEST_FILE="${TEST_FILE:-${RAY_DATA_HOME}/data/aime-2024.parquet}"
-# Optional Hydra list for multi-dataset validation (e.g. [aime25,aime24,math500]).
-VAL_FILES="${VAL_FILES:-}"
+export TRAIN_FILE="${TRAIN_FILE:-${RAY_DATA_HOME}/data/dapo_math_17k/train_base.parquet}"
+export TEST_FILE="${TEST_FILE:-${RAY_DATA_HOME}/data/dapo_eval/aime2025_x16_base.parquet}"
+# Hydra list for multi-dataset validation (set VAL_FILES="" to fall back to single TEST_FILE).
+VAL_FILES="${VAL_FILES-[${RAY_DATA_HOME}/data/dapo_eval/aime2025_x16_base.parquet,${RAY_DATA_HOME}/data/dapo_eval/aime2024_x16_base.parquet,${RAY_DATA_HOME}/data/dapo_eval/math500_base.parquet]}"
 export PROJECT_NAME="${PROJECT_NAME:-verl_tpu_dapo}"
 export EXPERIMENT_NAME="${EXPERIMENT_NAME:-qwen3_5_35b_base_dapo_math_8k}"
 export SEED="${SEED:-1}"
@@ -173,9 +178,11 @@ LOSS_AGG_MODE="${LOSS_AGG_MODE:-token-mean}"
 MAX_OFF_POLICY_THRESHOLD="${MAX_OFF_POLICY_THRESHOLD:-6}"
 MAX_OFF_POLICY_STRATEGY="${MAX_OFF_POLICY_STRATEGY:-wait}"
 SAMPLER_POLL_INTERVAL="${SAMPLER_POLL_INTERVAL:-0.1}"
+# Experimental / unverified under separate_async (all reported 3-seed runs keep ENABLE_FILTER_GROUPS=False).
+# V1 StreamingDataloader reads max_inflight_gen_batches (max_num_gen_batches is ignored with a warning in V1).
 ENABLE_FILTER_GROUPS="${ENABLE_FILTER_GROUPS:-False}"
 FILTER_GROUPS_METRIC="${FILTER_GROUPS_METRIC:-acc}"
-MAX_NUM_GEN_BATCHES="${MAX_NUM_GEN_BATCHES:-10}"
+MAX_INFLIGHT_GEN_BATCHES="${MAX_INFLIGHT_GEN_BATCHES:-3}"
 
 EXTRA_OVERRIDES=()
 
@@ -334,7 +341,7 @@ if [[ "${ENABLE_FILTER_GROUPS,,}" == "true" ]]; then
     EXTRA_OVERRIDES+=(
         "algorithm.filter_groups.enable=True"
         "algorithm.filter_groups.metric=${FILTER_GROUPS_METRIC}"
-        "algorithm.filter_groups.max_num_gen_batches=${MAX_NUM_GEN_BATCHES}"
+        "algorithm.filter_groups.max_inflight_gen_batches=${MAX_INFLIGHT_GEN_BATCHES}"
     )
 fi
 
