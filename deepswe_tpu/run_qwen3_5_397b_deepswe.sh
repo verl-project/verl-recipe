@@ -6,9 +6,11 @@
 # fp32 masters + CPU optimizer offload, bf16 gradient reduce-scatter; 64 x 2x2x1 rollout replicas = 256 chips / 512 TensorCores with on-load
 # online FP8 MoE quantization and dummy weight load), 64k context (8k prompt + 56k response), RLOO, wait off-policy,
 # lookahead sandbox warming, and 0.992_1.008 rollout correction band. When training ends (finished, failed, or stopped
-# with `ray job stop`), everything the run created in the sandbox namespace is deleted by SANDBOX_RUN_ID.
+# with `ray job stop`), everything the run created in the sandbox namespace is deleted by SANDBOX_RUN_ID; if the head
+# pod itself goes away (deleted, evicted, preempted), the cluster deletes the run's sandboxes through SANDBOX_OWNER_POD.
 #
-# Delegates launcher wiring and Hydra overrides (including the sandbox cleanup trap) to run_qwen3_5_35b_deepswe.sh.
+# Delegates launcher wiring and Hydra overrides (including the sandbox cleanup trap and owner pod) to
+# run_qwen3_5_35b_deepswe.sh.
 
 set -xeuo pipefail
 
@@ -133,10 +135,8 @@ export TASK_CONFIG="${TASK_CONFIG:-${SCRIPT_DIR}/task_config.yaml}"
 export GATEWAY_COUNT="${GATEWAY_COUNT:-16}"
 export CONCURRENCY="${CONCURRENCY:-1024}"
 export MASK_UNFINISHED_EPISODE="${MASK_UNFINISHED_EPISODE:-False}"
-# Delete the run's sandboxes (up to ~1024 claimed pods plus warm pools at this scale) when training ends; 0 keeps them.
-# The timeout bounds the cleanup in seconds.
-export SANDBOX_RUN_CLEANUP="${SANDBOX_RUN_CLEANUP:-1}"
-export SANDBOX_CLEANUP_TIMEOUT="${SANDBOX_CLEANUP_TIMEOUT:-600}"
+# Sandbox cleanup (SANDBOX_RUN_CLEANUP, SANDBOX_CLEANUP_TIMEOUT, SANDBOX_OWNER_POD) is set up by
+# run_qwen3_5_35b_deepswe.sh; its defaults also cover this scale (up to ~1024 claimed pods plus warm pools).
 
 exec bash "${SCRIPT_DIR}/run_qwen3_5_35b_deepswe.sh" \
   "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.ep_transport=${EP_TRANSPORT}" \
