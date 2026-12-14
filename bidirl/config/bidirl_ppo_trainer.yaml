@@ -1,0 +1,92 @@
+hydra:
+  searchpath:
+    - pkg://verl.trainer.config
+
+defaults:
+  - ppo_trainer
+  - _self_
+
+async_training:
+  staleness_threshold: 0.1
+  trigger_parameter_sync_step: 4
+  require_batches: 1
+  partial_rollout: true
+  use_trainer_do_validate: false
+
+rollout:
+  nnodes: 1
+  n_gpus_per_node: 4
+  n: 4
+  total_rollout_steps: 100
+
+data:
+  gen_batch_size: 1
+
+actor_rollout_ref:
+  rollout:
+    calculate_log_probs: true
+    free_cache_engine: true
+    checkpoint_engine:
+      backend: nccl
+  actor:
+    use_rollout_log_probs: true
+  model:
+    use_remove_padding: true
+
+algorithm:
+  rollout_correction:
+    bypass_mode: true
+
+bidirl:
+  directions:
+    rollout_on_trainer: false
+    trainer_on_rollout: false
+  rollout:
+    # Standalone rollout uses actor_rollout_ref.rollout.gpu_memory_utilization.
+    # Hybrid replicas share the Trainer device and therefore require headroom.
+    hybrid_gpu_memory_utilization: 0.85
+    trainer_borrow_drain_timeout_s: 5.0
+    # Both limits cover new dispatch and targeted migration. Null disables the limit.
+    hybrid_max_inflight_per_replica: 16
+    hybrid_window_max_requests: 128
+    # Move at most this many in-flight trajectories per R-on-T window.
+    # Migration also requires partial_rollout and is bounded by replica capacity.
+    rebalance_enabled: false
+    rebalance_max_requests: 64
+  trainer:
+    # Allow both pools to pull divisor-safe chunks as their ranks finish.
+    dynamic_chunking: false
+    # Trajectories per chunk. Null targets a pool's proportional share of half the mini-batch,
+    # with a minimum of 2 * pool_world_size * micro_batch.
+    chunk_size: null
+    # Keep the rollout pool isolated if any rank cannot confirm abort before this deadline.
+    abort_timeout_s: 30.0
+  scheduler:
+    mode: rate_based
+    minimum_model_confidence: 0.5
+    online_profiling: true
+    ema_alpha: 0.25
+    # Exclude the first N global steps from rate and switching-cost estimates.
+    profiler_warmup_steps: 1
+    # Candidate windows between probes after three consecutive measured losses.
+    probe_interval: 20
+    # Shorter interval while a negative prediction is still being confirmed.
+    zero_gain_probe_interval: 4
+    # Protect rollout unless idle, the queue meets the floor, or measured training gains cover the stall.
+    require_rollout_headroom: true
+    # Fraction of a training batch, capped by the staleness budget. Zero allows an empty queue.
+    trainer_min_headroom_ratio: 1.0
+    # Static priors in trajectories per second (trainer) or prompt groups per second (rollout).
+    primary_samples_per_second: 1.0
+    # Null scales the trainer prior by the ratio of auxiliary to primary workers.
+    auxiliary_samples_per_second: null
+    rollout_primary_samples_per_second: 1.0
+    rollout_auxiliary_samples_per_second: 1.0
+    model_confidence: 1.0
+    memory_required_gib: 0.0
+    memory_free_gib: 1000000.0
+    switch_cost:
+      # Initial estimates in seconds. Calibrate with the per-phase borrowing metrics.
+      switch_in: 2.0
+      synchronize: 3.0
+      switch_out: 2.0
