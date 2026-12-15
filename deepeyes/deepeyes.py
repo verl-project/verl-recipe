@@ -248,13 +248,14 @@ def compute_score(
         is_format_error = True
         answer_text = solution_str.strip()
 
-    # Accuracy: LLM judge, strict semantic equivalence with the ground truth.
-    acc_reward = _judge_accuracy(extra_info.get("question", ""), ground_truth, answer_text)
-
-    # Penalise excessively long answers (potential judge hacking).
+    # Penalise excessively long answers (potential judge hacking) without
+    # spending a judge request on a score that will be discarded.
     if len(answer_text) >= 1000:
         acc_reward = 0.0
         is_format_error = True
+    else:
+        # Accuracy: LLM judge, strict semantic equivalence with the ground truth.
+        acc_reward = _judge_accuracy(extra_info.get("question", ""), ground_truth, answer_text)
 
     # Tool usage: works for both the JSON (Qwen2.5-VL) and XML (Qwen3.5)
     # <tool_call> formats.
