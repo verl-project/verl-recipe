@@ -222,8 +222,10 @@ AGENT_OVERRIDES=(
   "reward.custom_reward_function.path=pkg://uni_agent.framework.task_runner"
   "reward.custom_reward_function.name=score_from_runner_result"
 )
-# Only forward optional sandbox/node-selector env vars when set, so unset vars do not arrive as "".
-for _opt_var in SANDBOX_NAMESPACE SANDBOX_RUN_ID SANDBOX_RUN_CLEANUP SANDBOX_OWNER_POD NODE_SELECTOR_KEY \
+# Only forward optional sandbox/lookahead/node-selector env vars when set, so unset vars do not arrive as "".
+for _opt_var in \
+  VERL_SANDBOX_LOOKAHEAD_NONBLOCK VERL_SANDBOX_LOOKAHEAD_DEPTH VERL_SANDBOX_MAX_HANDED_OUT \
+  SANDBOX_NAMESPACE SANDBOX_RUN_ID SANDBOX_RUN_CLEANUP SANDBOX_OWNER_POD NODE_SELECTOR_KEY \
   NODE_SELECTOR_VAL; do
   if [[ "${!_opt_var:-}" == *"'"* ]]; then
     echo "ERROR: ${_opt_var} must not contain a single quote (it is passed as a quoted Hydra override)." >&2
