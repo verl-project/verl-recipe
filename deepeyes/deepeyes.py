@@ -207,9 +207,15 @@ def compute_score(
     solution_str: str,
     ground_truth: str,
     extra_info: dict[str, Any] | None = None,
+    answer_max_chars: int = 1000,
     **kwargs,
 ) -> dict[str, Any]:
-    """Return ``0.8 * acc + 0.2 * format + 1.2 * tool`` for a DeepEyes rollout."""
+    """Return ``0.8 * acc + 0.2 * format + 1.2 * tool`` for a DeepEyes rollout.
+
+    ``answer_max_chars`` is the len(answer_text) cutoff above which an answer is
+    treated as a judge-hacking format error; it can be set via
+    ``reward.custom_reward_function.reward_kwargs``.
+    """
     extra_info = extra_info or {}
     is_format_error = False
 
@@ -250,7 +256,7 @@ def compute_score(
 
     # Penalise excessively long answers (potential judge hacking) without
     # spending a judge request on a score that will be discarded.
-    if len(answer_text) >= 1000:
+    if len(answer_text) >= answer_max_chars:
         acc_reward = 0.0
         is_format_error = True
     else:

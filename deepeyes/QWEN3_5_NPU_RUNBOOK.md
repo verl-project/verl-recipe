@@ -53,19 +53,19 @@ GRPO → FSDP2 训练（Qwen3.5 混合注意力：GDN + full attention）
 | torch / torch_npu | 2.9.0+cpu / 2.9.0 |
 | 内存 / 磁盘 | ~2 TB / 约 100 GB 可用（装完整个栈+4B 模型后约剩 50 GB） |
 
-### 1.2 软件栈（与仓库 Qwen3.5 Ascend 镜像保持一致）
+### 1.2 软件栈（与 Qwen3.5 Ascend 镜像保持一致）
 
 | 组件 | 版本 | 说明 |
 | --- | --- | --- |
 | vllm | 0.18.0 | NPU 上以 `VLLM_TARGET_DEVICE=empty` 安装（不需要 CUDA 编译） |
 | vllm-ascend | 0.18.0 | aarch64 wheel，含 NPU 自定义算子 |
 | torch / torch_npu | 2.9.0 | vllm-ascend 0.18.0 的硬性要求 |
-| transformers | `5.3.0.dev0 @ cc7ab9be`（镜像同款） | 必须包含 `transformers.models.qwen3_5`；仓库镜像见 `docker/ascend/Dockerfile.ascend_8.5.2_a2_qwen3-5` |
+| transformers | `5.3.0.dev0 @ cc7ab9be`（镜像同款） | 必须包含 `transformers.models.qwen3_5` |
 | numpy | < 2.0 | vllm-ascend 要求；verl NPU 依赖本身也 pin 了 `<2.0.0` |
 | triton-ascend | 3.2.2（`requirements-npu.txt`） | vllm-ascend 0.18.0 的 wheel 元数据写 3.2.0；若启动报错回退 3.2.0 |
 | verl | 本仓库 `main` | `pip install -e . --no-deps`（见 2.3 的原因） |
 
-> 版本冲突说明：vllm 0.18.0 的 wheel 元数据写 `transformers<5`，而仓库镜像实际安装的是
+> 版本冲突说明：vllm 0.18.0 的 wheel 元数据写 `transformers<5`，而 Ascend 镜像实际安装的是
 > `5.3.0.dev0`（运行时可用）。verl `main` 的 `requirements.txt` 写 `transformers>=5.5.3`，
 > 这是 GPU 路径的 pin；Qwen3.5 NPU 示例脚本头部明确标注 `transformers@cc7ab9be`，以该组合为准。
 > 因此安装 verl 时使用 `--no-deps`，避免 resolver 把 torch/numpy/transformers 改坏。
@@ -477,6 +477,17 @@ PY
 
 预期返回 `{'score': ~2.0, 'acc': 1.0, 'format': 0.0, 'tool_used': 1.0, ...}`
 （judge 可用时 acc=1）。
+
+超长答案惩罚：`answer_text` 长度达到 `answer_max_chars`（默认 1000 字符）时，`compute_score` 不再调用 judge，直接将 `acc` 置 0 并标记格式错误（总分 `-0.2`）。该阈值可在配置中调整（默认行为不变）：
+
+```yaml
+reward:
+  custom_reward_function:
+    reward_kwargs:
+      answer_max_chars: 1000
+```
+
+或在命令行覆盖：`reward.custom_reward_function.reward_kwargs.answer_max_chars=<n>`。
 
 ---
 

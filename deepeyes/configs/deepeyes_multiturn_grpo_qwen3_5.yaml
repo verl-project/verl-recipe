@@ -41,3 +41,5 @@ reward:
   custom_reward_function:
     path: "pkg://recipe.deepeyes.deepeyes"
     name: compute_score
+    reward_kwargs:
+      answer_max_chars: 1000

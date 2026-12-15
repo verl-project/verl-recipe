@@ -6,7 +6,7 @@
 
 | 项 | 版本 / 说明 |
 | --- | --- |
-| 节点 | 71.10.29.142（HDK 25.2.0）、71.10.29.138（HDK 25.5.2） |
+| 节点 | 节点 A（HDK 25.2.0）、节点 B（HDK 25.5.2） |
 | 镜像 | `quay.io/ascend/vllm-ascend:v0.27.1rc1`（CANN 9.1.0、vLLM 0.27.1、transformers 5.14.1） |
 | 运行环境 | 镜像内 micromamba conda env（Python 3.12.16），通过 `image.pth` 引入镜像 site-packages |
 | 训练 | verl main（本 recipe），FSDP2，Ray 2.48，2 节点 |
@@ -30,7 +30,7 @@
 
 - 现象：`hcclCommInitRootInfoConfig error code 1`，部分 rank 未连接。
 - 根因：节点存在 tun/docker/br 等多张网卡，HCCL 自动选择错误。
-- 处理：设置 `HCCL_SOCKET_IFNAME=enp67s0f0np0`（71.10.29.x 网卡），并写入 Ray `runtime_env`。
+- 处理：设置 `HCCL_SOCKET_IFNAME=<节点间通信网卡名>`（按节点实际网卡填写），并写入 Ray `runtime_env`。
 
 ### 4. 单卡多进程 NPU socket 端口冲突
 
@@ -59,8 +59,8 @@
 
 - 现象：`capture_end ... error code 507903`，CANN plog 报 `rtStreamWaitEvent: ErrCode=207005, desc=[driver error:resource alloc fail]`；单实例同样失败。
 - 概念：HDK 是宿主侧昇腾驱动包（驱动 + 固件 + npu-smi/hccn_tool），挂载在容器 `/usr/local/Ascend/driver`；CANN 是镜像内软件栈（runtime/acl/HCCL/算子，版本 9.1.0）。两者独立版本化；CANN 的图捕获 API 最终调用驱动的流/事件捕获与资源分配。
-- 根因：142 的 HDK 25.2.0（固件 7.7.0.3）低于 CANN 9.1.0 镜像配套的驱动版本。同一镜像在 138（HDK 25.5.2、固件 7.8.0.7）可正常 capture；plog 中 207005/507903 均为驱动/运行时错误，并非 CANN 不支持该 API。
-- 处理：`actor_rollout_ref.rollout.enforce_eager=True`。彻底修复需将 142 的驱动与固件升级到 ≥25.5（与 138 一致）。
+- 根因：节点 A 的 HDK 25.2.0（固件 7.7.0.3）低于 CANN 9.1.0 镜像配套的驱动版本。同一镜像在节点 B（HDK 25.5.2、固件 7.8.0.7）可正常 capture；plog 中 207005/507903 均为驱动/运行时错误，并非 CANN 不支持该 API。
+- 处理：`actor_rollout_ref.rollout.enforce_eager=True`。彻底修复需将节点 A 的驱动与固件升级到 ≥25.5（与节点 B 一致）。
 
 ### 9. FRACTAL_NZ 导致权重同步 wake_up 失败
 
@@ -88,11 +88,12 @@
 - 处理：已验证 judge 侧 `--override-generation-config '{"max_new_tokens": 64}'` 生效（thinking-on 生成被截断到 64 tokens，单请求 1.08s，`finish_reason=length`）；正式 judge 已用该参数重启。客户端在请求中设置 `max_tokens` 或提高超时同样有效，但需要重启训练进程。
 - 已应用：2026-11-04 02:07 在 actor 更新窗口内重启 judge（未造成奖励失败）。验证：长回复被截断为 64 tokens（0.87s），正常请求 0.10s；重启后未再出现 60s 超时。
 - 副作用：显式 `max_new_tokens=64` 后，prompt 超过 8128 token 的 judge 请求会被 vLLM 以 400 拒绝（实测报错 `maximum context length is 8192 ... prompt contains at least 8129 input tokens`）。模型回答很长（长尾）时 judge prompt 超限，重试 3 次后该样本奖励记 0；基线 run 出现 19 次（5 步），关闭长尾生成后约 8 次/步。待处理：在 `_judge_accuracy` 中截断 `answer_text`（保留尾部最终答案），或将 judge `max_model_len` 提高到 16384 以上。
+- 更新（2026-12-15）：`compute_score` 已把 `len(answer_text) >= answer_max_chars` 检查移到 judge 调用之前，超长答案不再发 judge 请求（同时避开上面的 400 重试路径）。阈值默认 1000，可通过 `reward.custom_reward_function.reward_kwargs.answer_max_chars` 调整。
 
 ### 13. 节点被其他容器占用
 
 - 现象：vLLM 启动报 `Free memory on device (4.29/60.96 GiB) is less than desired`。
-- 根因：138 上其他容器占满 8 卡（约 50GB/卡），Ray 不感知容器外占用。
+- 根因：节点 B 上其他容器占满 8 卡（约 50GB/卡），Ray 不感知容器外占用。
 - 处理：启动前用宿主机 `docker ps` 与 `npu-smi` 检查；由资源方停止占用容器。
 
 ### 14. vLLM 引擎失败后 worker 残留占显存
@@ -104,7 +105,7 @@
 
 - 现象：每步 rollout 结束后有约 27 分钟仅有 host 侧工作，NPU 空闲。
 - 根因：HDK 25.2.0 < 25.3.rc1，verl 回退到共享内存做权重同步（`IPC is not supported ... Falling back to shared memory`）。
-- 建议：升级 142 HDK（≥25.5，与 138 一致）以启用 IPC 与 ACL graph，或将训练迁移到 138。
+- 建议：升级节点 A 的 HDK（≥25.5，与节点 B 一致）以启用 IPC 与 ACL graph，或将训练迁移到节点 B。
 
 ### 16. 每次启动重复过滤超长 prompt（filter 缓存不命中）
 
@@ -121,7 +122,7 @@
 ### 18. vLLM 启动时 torch.compile 缓存加载失败并重新编译
 
 - 现象：每个 rollout worker 启动时打一条 `WARNING ... [decorators.py:321] Compiling model again due to a load failure from /root/.cache/vllm/torch_compile_cache/torch_aot_compile/<hash>/rank_X_0/model, reason: While executing %triton_kernel_wrapper_mutation ...`，本 run 3 条、基线 4 条，均出现在 vLLM 引擎初始化阶段（08:20:54–55）。
-- 根因：vLLM 的 AOT compile 缓存产物（含 inductor 生成的 Triton kernel wrapper，如 RMSNorm）在 Ascend 环境无法加载，vLLM 捕获 `load failure` 后回退为现场重新编译。138 未设 `enforce_eager`（使用 compile + ACL graph），因此每个 TP worker 各出现一次。
+- 根因：vLLM 的 AOT compile 缓存产物（含 inductor 生成的 Triton kernel wrapper，如 RMSNorm）在 Ascend 环境无法加载，vLLM 捕获 `load failure` 后回退为现场重新编译。节点 B 未设 `enforce_eager`（使用 compile + ACL graph），因此每个 TP worker 各出现一次。
 - 影响：仅启动阶段每个 worker 多花约 1–2 分钟；重新编译成功后正常服务，稳态 rollout 不受影响。属预期回退，不是故障。
 - 处理：无需处理；如需消除该日志，可删除 `/root/.cache/vllm/torch_compile_cache/torch_aot_compile` 或设置 `VLLM_DISABLE_COMPILE_CACHE=1`（效果相同，每次启动仍会编译）。
 
@@ -133,7 +134,7 @@
 
 ## 单步耗时分析
 
-配置：8 卡（142），`train_batch_size=64`、`rollout.n=8`、`max_response_length=16384`，eager 推理。
+配置：8 卡（节点 A），`train_batch_size=64`、`rollout.n=8`、`max_response_length=16384`，eager 推理。
 
 - 单步 79–92 分钟（进度条累计平均 4850s/步）；517 步约 28 天。
 - 构成（按日志中 pending/running 时间戳实测）：
@@ -145,18 +146,18 @@
   1. 权重同步依赖共享内存（HDK 25.2.0 无 IPC）；
   2. rollout 使用 eager 模式（HDK 25.2.0 无 ACL graph）；
   3. judge 超时拖慢 rollout 尾部。
-- 提速路径：升级 142 驱动后预计每步 30–40 分钟；或使用 16 卡训练（rollout 与更新近似减半）。
+- 提速路径：升级节点 A 驱动后预计每步 30–40 分钟；或使用 16 卡训练（rollout 与更新近似减半）。
 
-## 提速实验（138，2026-11-04）：bypass old_log_prob + actor torch.compile
+## 提速实验（节点 B，2026-11-04）：bypass old_log_prob + actor torch.compile
 
-开关（`run_full_138.sh` 末尾追加）：
+开关（启动脚本末尾追加）：
 
 ```bash
 algorithm.rollout_correction.bypass_mode=True
 actor_rollout_ref.actor.use_torch_compile=True
 ```
 
-环境：138 单机 8 卡（ACL graph + IPC）。基线为同机 step 11–15；实验从 step 15 checkpoint 恢复（step 16 起）。计时取自日志中的 `timing_s/*`。
+环境：节点 B 单机 8 卡（ACL graph + IPC）。基线为同机 step 11–15；实验从 step 15 checkpoint 恢复（step 16 起）。计时取自日志中的 `timing_s/*`。
 
 | 阶段 (s) | 基线 step 11–15 均值 | 实验 step 17–53 均值（37 步） |
 | --- | --- | --- |
