@@ -271,7 +271,7 @@ kubectl exec -n "${NAMESPACE}" "${HEAD_POD}" -- ray status
 This recipe targets upstream `verl` `main` together with `verl-hardware-plugin` `main` (for TPU support) and `uni-agent`. See [`REQUIRED_VERL.txt`](./REQUIRED_VERL.txt). Advantage estimation defaults to `ADV_ESTIMATOR=grpo_loo` (registered in [`deepswe.py`](./deepswe.py); set `ADV_ESTIMATOR=rloo` for unscaled LOO), and rollout correction defaults to `ROLLOUT_IS=token` (`ROLLOUT_IS_THRESHOLD=5.0`) paired with `ROLLOUT_RS=seq_mean_k1,seq_mean_k2`.
 
 ### What it is for
-[`run_qwen3_5_35b_deepswe.sh`](./run_qwen3_5_35b_deepswe.sh) wires `uni-agent`'s `AgentFrameworkRolloutAdapter` (`ReActAgent` + `r2e_gym` + `GKEAgentSandbox`) into `verl`'s V1 async PPO/RLOO trainer (`verl/examples/tpu/grpo/run_qwen3_5_torchtitan.sh`). [`run_qwen3_5_397b_deepswe.sh`](./run_qwen3_5_397b_deepswe.sh) sets the validated defaults for `Qwen3.5-397B-A17B` at 64k context (`128` trainer chips `TP=1/CP=4/EP=8/DP_shard=64` with `PARAM_DTYPE=bfloat16`, `FP32_MASTER=True`, `OPTIMIZER_HOST_OFFLOAD=True`, and `64 x 2x2x1` FP8 MoE rollout replicas paired with [`task_config.yaml`](./task_config.yaml)) and delegates to `run_qwen3_5_35b_deepswe.sh`. It trains with decoupled PPO by default; set `BYPASS_MODE=True` to use the rollout's log-probs as `old_log_prob` and skip the trainer's forward-only pass, or keep the default and set `STATIC_LOG_PROB_MICRO_BATCH_LEN` (for example `131072`) to give that pass a larger static micro-batch.
+[`run_qwen3_5_35b_deepswe.sh`](./run_qwen3_5_35b_deepswe.sh) wires `uni-agent`'s `AgentFrameworkRolloutAdapter` (`ReActAgent` + `r2e_gym` + `GKEAgentSandbox`) into `verl`'s V1 async PPO/RLOO trainer (`verl/examples/tpu/grpo/run_qwen3_5_torchtitan.sh`). [`run_qwen3_5_397b_deepswe.sh`](./run_qwen3_5_397b_deepswe.sh) sets the validated defaults for `Qwen3.5-397B-A17B` at 64k context (`128` trainer chips `TP=1/CP=4/EP=8/DP_shard=64` with `PARAM_DTYPE=bfloat16`, `FP32_MASTER=True`, `OPTIMIZER_HOST_OFFLOAD=True`, and `64 x 2x2x1` FP8 MoE rollout replicas paired with [`task_config.yaml`](./task_config.yaml)) and delegates to `run_qwen3_5_35b_deepswe.sh`, so it inherits the same sandbox cleanup (`SANDBOX_RUN_CLEANUP`, `SANDBOX_CLEANUP_TIMEOUT`, `SANDBOX_OWNER_POD`). It trains with decoupled PPO by default; set `BYPASS_MODE=True` to use the rollout's log-probs as `old_log_prob` and skip the trainer's forward-only pass, or keep the default and set `STATIC_LOG_PROB_MICRO_BATCH_LEN` (for example `131072`) to give that pass a larger static micro-batch.
 
 ### How the launch command should look
 - Because `ray job submit` starts in `/app` with a clean environment on the head pod, pass your `export` statements inside `bash -c "..."` so both the shell script and `ray.init(runtime_env=...)` inherit them.
@@ -316,7 +316,11 @@ kubectl exec -n "${NAMESPACE}" "${HEAD_POD}" -- \
 # Check warm pools and active sandbox claims in your namespace
 kubectl get sandboxwarmpools,sandboxclaims -n "${NAMESPACE}"
 
-# If a job is preempted or killed before on_train_end() tears down its sandboxes, reap that run by its run-id label.
+# When training ends (finished, failed, or stopped with `ray job stop`), the trainer and the launcher delete everything
+# the run created in the sandbox namespace, selected by SANDBOX_RUN_ID (SANDBOX_RUN_CLEANUP=0 keeps it). The launcher's
+# pod (SANDBOX_OWNER_POD, default: the Ray head pod) also owns the run's warm pools, templates and claims, so if that
+# pod is evicted or deleted, for example when the TPU reservation ends, the cluster deletes them and their sandbox pods.
+# If the head pod is not in SANDBOX_NAMESPACE (no owner is set then), reap a killed run by its run-id label.
 # SANDBOX_RUN_ID is the value you exported, or the generated "deepswe-<MMDD-HHMMSS>" printed at the top of the job
 # log. The ":?" guard aborts if it is unset; never match on names with grep, an empty pattern matches every job.
 kubectl exec -n "${NAMESPACE}" "${HEAD_POD}" -- \

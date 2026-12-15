@@ -15,7 +15,8 @@
 
 This module lives in the TPU DeepSWE recipe folder (``verl-recipe/deepswe_tpu/deepswe.py``) and is loaded through
 ``VERL_USE_EXTERNAL_MODULES`` so core ``verl`` trainer files remain untouched. The decisions about what to warm are
-in ``sandbox_lookahead.py``; the sandbox provider only supplies ``prewarm`` and ``unwarm``.
+in ``sandbox_lookahead.py``; the sandbox provider only supplies ``prewarm`` and ``unwarm``. When training ends, also
+when it fails, everything the run created in the sandbox namespace is deleted (see ``_cleanup_run_sandboxes``).
 """
 
 from __future__ import annotations
@@ -42,6 +43,34 @@ from .sandbox_lookahead import LookaheadBatches, PoolKey, WarmPools, sandbox_req
 logger = logging.getLogger(__name__)
 
 _EVAL_BATCH = "eval"
+
+
+def _cleanup_run_sandboxes() -> None:
+    """Delete everything this run (``SANDBOX_RUN_ID``) created in the sandbox namespace. Never raises.
+
+    Sandboxes and warm pools are otherwise deleted only by the processes that created them, and only when those
+    exit cleanly; a rollout worker that dies, or a failed run, leaves its pods running. The run ID scopes the
+    deletion, so other runs in the namespace are not touched. ``SANDBOX_RUN_CLEANUP=0`` keeps the sandboxes.
+    """
+    if os.getenv("SANDBOX_RUN_CLEANUP", "1").strip().lower() in ("0", "false", "no"):
+        return
+    run_id = os.getenv("SANDBOX_RUN_ID")
+    if not run_id:
+        logger.warning("SANDBOX_RUN_ID is not set, so this run's sandboxes cannot be told apart; not cleaning up")
+        return
+    try:
+        counts = GKEAgentSandbox.cleanup_run()
+    except Exception:
+        logger.warning(
+            "Sandbox cleanup for run %s failed; remove what is left with "
+            "`python -m agent_sandbox_rl.reaper --in-cluster --namespace <namespace> --run-id %s`",
+            run_id,
+            run_id,
+            exc_info=True,
+        )
+    else:
+        # WARNING so it shows with verl's default log level: this is the record of what the run left behind.
+        logger.warning("Sandbox cleanup for run %s deleted: %s", run_id, counts)
 
 
 class _DeepSWESandboxLookaheadMixin:
@@ -147,6 +176,19 @@ class _DeepSWESandboxLookaheadMixin:
         pools, self._warm_pools = getattr(self, "_warm_pools", None), None
         if pools is not None:
             pools.close()
+
+    def fit(self: PPOTrainer, agent_loop_manager: Any) -> None:
+        """Train, then delete every sandbox of the run, also when training raises.
+
+        ``PPOTrainer`` calls ``on_train_end`` only after a successful loop, so the cleanup cannot live there alone.
+        """
+        try:
+            super().fit(agent_loop_manager)  # type: ignore[misc]
+        finally:
+            try:
+                self._close_sandbox_lookahead()
+            finally:
+                _cleanup_run_sandboxes()
 
     def _raw_next_train_batch(self: PPOTrainer, num_prompts: int | None = None) -> TensorDict:
         return super()._next_train_batch(num_prompts)  # type: ignore[misc]

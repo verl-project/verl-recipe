@@ -126,6 +126,17 @@ export SANDBOX_EVAL_REPLICAS="${SANDBOX_EVAL_REPLICAS:-1}"
 # in the namespace, and is what the reaper selects on after a crash (see README).
 # Lowercase letters, digits and "-" only: it becomes part of Kubernetes resource names.
 export SANDBOX_RUN_ID="${SANDBOX_RUN_ID:-deepswe-$(date +%m%d-%H%M%S)}"
+# When training ends, however it ends, delete everything this run created in the sandbox namespace (see the
+# cleanup trap at the end of this script). 0 keeps the sandboxes; the timeout bounds the cleanup in seconds.
+export SANDBOX_RUN_CLEANUP="${SANDBOX_RUN_CLEANUP:-1}"
+export SANDBOX_CLEANUP_TIMEOUT="${SANDBOX_CLEANUP_TIMEOUT:-600}"
+# The pod this launcher runs in, normally the Ray head pod, becomes the Kubernetes owner of the run's warm pools,
+# templates and claims: when it is gone (evicted when a reservation ends, preempted, deleted), the cluster deletes
+# them and their sandbox pods even though no process of the run is left to clean up. It must be in SANDBOX_NAMESPACE;
+# uni-agent checks that and sets no owner otherwise. Set it to another pod name, or to "" to turn ownership off.
+if [[ -n "${KUBERNETES_SERVICE_HOST:-}" ]]; then
+  export SANDBOX_OWNER_POD="${SANDBOX_OWNER_POD-${HOSTNAME:-}}"
+fi
 
 # vLLM-TorchTPU kernel flags, TorchTitan TPU options, tpu-sync options, and rollout correction band.
 TPU_MOE_SKIP_PADDED_TOKENS="${TPU_MOE_SKIP_PADDED_TOKENS:-1}"
@@ -212,7 +223,8 @@ AGENT_OVERRIDES=(
   "reward.custom_reward_function.name=score_from_runner_result"
 )
 # Only forward optional sandbox/node-selector env vars when set, so unset vars do not arrive as "".
-for _opt_var in SANDBOX_NAMESPACE SANDBOX_RUN_ID NODE_SELECTOR_KEY NODE_SELECTOR_VAL; do
+for _opt_var in SANDBOX_NAMESPACE SANDBOX_RUN_ID SANDBOX_RUN_CLEANUP SANDBOX_OWNER_POD NODE_SELECTOR_KEY \
+  NODE_SELECTOR_VAL; do
   if [[ "${!_opt_var:-}" == *"'"* ]]; then
     echo "ERROR: ${_opt_var} must not contain a single quote (it is passed as a quoted Hydra override)." >&2
     exit 1
@@ -369,7 +381,24 @@ elif [[ -n "${STATIC_LOG_PROB_MICRO_BATCH_LEN}" ]]; then
   )
 fi
 
-exec bash "${VERL_ROOT}/examples/tpu/grpo/run_qwen3_5_torchtitan.sh" \
+# Delete everything this run (SANDBOX_RUN_ID) created in the sandbox namespace when the trainer exits, however it
+# exits: finished, failed, or stopped with SIGTERM/SIGINT (for example `ray job stop`). The trainer does the same at
+# the end of fit(); this also covers exits where Python never gets there. The cleanup runs in its own session because
+# `ray job stop` SIGKILLs the job's process group a few seconds (RAY_JOB_STOP_WAIT_TIME_S, default 3) after SIGTERM.
+cleanup_run_sandboxes() {
+  local rc=$?
+  trap - EXIT INT TERM
+  if [[ ! "${SANDBOX_RUN_CLEANUP,,}" =~ ^(0|false|no)$ ]]; then
+    setsid --wait timeout "${SANDBOX_CLEANUP_TIMEOUT}" python3 -c \
+      'from uni_agent.sandbox.gke import GKEAgentSandbox; print(GKEAgentSandbox.cleanup_run())' ||
+      echo "WARNING: sandbox cleanup for run ${SANDBOX_RUN_ID} failed; remove what is left with" \
+        "python -m agent_sandbox_rl.reaper --in-cluster --namespace <namespace> --run-id ${SANDBOX_RUN_ID}" >&2
+  fi
+  exit "${rc}"
+}
+trap cleanup_run_sandboxes EXIT
+
+bash "${VERL_ROOT}/examples/tpu/grpo/run_qwen3_5_torchtitan.sh" \
     algorithm.adv_estimator="${ADV_ESTIMATOR}" \
     algorithm.use_kl_in_reward=False \
     "${MODE_OVERRIDES[@]}" \
@@ -398,4 +427,9 @@ exec bash "${VERL_ROOT}/examples/tpu/grpo/run_qwen3_5_torchtitan.sh" \
     "${OPTIMIZATION_OVERRIDES[@]}" \
     trainer.v1.sampler.max_off_policy_threshold="${MAX_OFF_POLICY_THRESHOLD}" \
     trainer.v1.sampler.max_off_policy_strategy="${MAX_OFF_POLICY_STRATEGY}" \
-    "$@"
+    "$@" &
+trainer_pid=$!
+# A background job of a non-interactive shell ignores SIGINT, so both signals are passed on as SIGTERM.
+trap 'kill -TERM "${trainer_pid}" 2>/dev/null || true; exit 130' INT
+trap 'kill -TERM "${trainer_pid}" 2>/dev/null || true; exit 143' TERM
+wait "${trainer_pid}"
