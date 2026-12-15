@@ -22,6 +22,7 @@ when it fails, everything the run created in the sandbox namespace is deleted (s
 from __future__ import annotations
 
 import logging
+import math
 import os
 from collections import defaultdict
 from typing import Any
@@ -33,10 +34,11 @@ from uni_agent.sandbox.gke import GKEAgentSandbox
 from uni_agent.tasks import TaskConfigResolver
 
 from verl.trainer.ppo.core_algos import ADV_ESTIMATOR_REGISTRY, register_adv_est
+from verl.trainer.ppo.v1.streaming_dataloader import DataLoaderExhausted, StreamingDataloaderAsync
 from verl.trainer.ppo.v1.trainer_base import TRAINER_REGISTRY, PPOTrainer
 from verl.trainer.ppo.v1.trainer_separate_async import PPOTrainerSeparateAsync
 from verl.trainer.ppo.v1.trainer_sync import PPOTrainerSync
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 
 from .sandbox_lookahead import LookaheadBatches, PoolKey, WarmPools, sandbox_requests
 
@@ -111,6 +113,17 @@ class _DeepSWESandboxLookaheadMixin:
 
         if os.getenv("VERL_SANDBOX_LOOKAHEAD", "1").strip().lower() in ("0", "false", "no"):
             return
+        if not callable(getattr(super(), "_next_train_batch", None)):
+            # verl#8978-era main fetches training batches in the StreamingDataloader actor, so the trainer has no
+            # ``_next_train_batch`` to wrap; use ``DeepSWEStreamingDataloaderAsync`` via
+            # ``trainer.v1.sampler.custom_sampler`` instead.
+            logger.warning(
+                "VERL_SANDBOX_LOOKAHEAD: this verl's trainer has no _next_train_batch (batches come from the "
+                "StreamingDataloader actor); trainer-side lookahead is disabled (set "
+                "VERL_SANDBOX_LOOKAHEAD_CUSTOM_SAMPLER=1 or trainer.v1.sampler.custom_sampler to enable "
+                "dataloader-side lookahead)."
+            )
+            return
 
         path = self._resolve_task_config_path()
         self._task_config_resolver = TaskConfigResolver.from_file(path) if path else TaskConfigResolver()
@@ -177,13 +190,15 @@ class _DeepSWESandboxLookaheadMixin:
         if pools is not None:
             pools.close()
 
-    def fit(self: PPOTrainer, agent_loop_manager: Any) -> None:
+    def fit(self: PPOTrainer, *args: Any, **kwargs: Any) -> Any:
         """Train, then delete every sandbox of the run, also when training raises.
 
         ``PPOTrainer`` calls ``on_train_end`` only after a successful loop, so the cleanup cannot live there alone.
+        Forwards ``*args, **kwargs`` so both pre-``verl#8978`` (``fit(agent_loop_manager)``) and ``verl#8978+``
+        (``fit(streaming_dataloader=...)``) signatures work cleanly.
         """
         try:
-            super().fit(agent_loop_manager)  # type: ignore[misc]
+            return super().fit(*args, **kwargs)  # type: ignore[misc]
         finally:
             try:
                 self._close_sandbox_lookahead()
@@ -343,6 +358,180 @@ def compute_grpo_loo_outcome_advantage(
 
     advantages = advantages_1d.to(dtype=token_level_rewards.dtype).unsqueeze(-1) * response_mask
     return advantages, advantages
+
+
+class DeepSWEStreamingDataloaderAsync(StreamingDataloaderAsync):
+    """Async ``StreamingDataloader`` subclass with GKE sandbox lookahead for ``verl#8978``+ main.
+
+    Enabled via ``VERL_SANDBOX_LOOKAHEAD_CUSTOM_SAMPLER=1`` (``trainer.v1.sampler.custom_sampler.{path,name}``).
+    On ``verl#8978``+, trainer-side lookahead is disabled unless this custom sampler is selected.
+
+    To keep the Ray actor's asyncio coordinator loop non-blocking and WarmPools bounded under stale/DAPO drops,
+    this adapter always runs non-blocking prewarming (``nonblock=True``, ``wait_on_prime=False``) and defaults
+    the high-water eviction fuse to ``in_flight_batches + 2`` when ``VERL_SANDBOX_MAX_HANDED_OUT`` is unset.
+    """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        self._sandbox_lookahead_initialized: bool = False
+        self._warm_pools: WarmPools | None = None
+        self._lookahead_batches: LookaheadBatches | None = None
+        self._task_config_resolver: TaskConfigResolver | None = None
+        self._partial_batch: TensorDict | None = None
+        self._partial_offset: int = 0
+        super().__init__(*args, **kwargs)
+
+    def _resolve_task_config_path(self) -> str | None:
+        try:
+            custom = self.config.actor_rollout_ref.rollout.get("custom", {}) or {}
+            af = custom.get("agent_framework", {}) or {}
+            runners = af.get("agent_runners", {}) or {}
+            task_runner = runners.get("task", {}) or {}
+            runner_kwargs = task_runner.get("runner_kwargs", {}) or {}
+            path = runner_kwargs.get("task_config_path")
+            return str(path) if path else None
+        except Exception:
+            return None
+
+    def _train_sandbox_requests(self, batch: Any) -> dict[PoolKey, int]:
+        rollout_n = getattr(self, "default_rollout_n", None)
+        if rollout_n is None:
+            rollout_n = self.config.actor_rollout_ref.rollout.get("n", 8)
+        return sandbox_requests(batch, self._task_config_resolver, per_sample=int(rollout_n or 8))
+
+    def _default_max_handed_out(self) -> int:
+        """Compute a bounded default high-water cap so stale/DAPO drops cannot leak WarmPools."""
+        in_flight: float | None = None
+        max_groups = getattr(self, "max_outstanding_groups", None)
+        if isinstance(max_groups, (int, float)) and max_groups > 0:
+            try:
+                train_bs = int(self.config.data.train_batch_size)
+            except Exception:
+                train_bs = 0
+            if train_bs > 0:
+                in_flight = math.ceil(max_groups / train_bs)
+        if in_flight is None:
+            for attr in ("max_outstanding_batches", "watermark_batches"):
+                val = getattr(self, attr, None)
+                if isinstance(val, (int, float)) and val > 0:
+                    in_flight = val
+                    break
+        if in_flight is None:
+            try:
+                sa = self.config.trainer.v1.separate_async
+                for key in ("max_outstanding_batches", "watermark_batches", "num_warmup_batches"):
+                    val = sa.get(key)
+                    if isinstance(val, (int, float)) and val > 0:
+                        in_flight = val
+                        break
+            except Exception:
+                in_flight = None
+        return max(2, math.ceil(in_flight if in_flight is not None else 4) + 2)
+
+    def _reset_sandbox_lookahead(self) -> None:
+        """Close any live lookahead pools and drop buffered prompts (e.g. before checkpoint reload or shutdown)."""
+        self._sandbox_lookahead_initialized = False
+        self._lookahead_batches = None
+        self._partial_batch = None
+        self._partial_offset = 0
+        pools, self._warm_pools = getattr(self, "_warm_pools", None), None
+        if pools is not None:
+            pools.close()
+
+    def _init_sandbox_lookahead(self) -> None:
+        if getattr(self, "_sandbox_lookahead_initialized", False):
+            return
+        self._sandbox_lookahead_initialized = True
+        if os.getenv("VERL_SANDBOX_LOOKAHEAD", "1").strip().lower() in ("0", "false", "no"):
+            return
+        raw_nonblock = os.getenv("VERL_SANDBOX_LOOKAHEAD_NONBLOCK", "").strip().lower()
+        if raw_nonblock in ("0", "false", "no"):
+            logger.warning(
+                "DeepSWEStreamingDataloaderAsync forces non-blocking sandbox prewarm (nonblock=True, "
+                "wait_on_prime=False) even with VERL_SANDBOX_LOOKAHEAD_NONBLOCK=%s so the actor's asyncio "
+                "event loop is never blocked.",
+                raw_nonblock,
+            )
+        path = self._resolve_task_config_path()
+        self._task_config_resolver = TaskConfigResolver.from_file(path) if path else TaskConfigResolver()
+        self._warm_pools = WarmPools(GKEAgentSandbox.prewarm, GKEAgentSandbox.unwarm, nonblock=True)
+        self._lookahead_batches = LookaheadBatches(
+            self._raw_next_train_batch,
+            self._train_sandbox_requests,
+            self._warm_pools,
+            wait_on_prime=False,
+            default_max_handed_out=self._default_max_handed_out(),
+            exhausted_exceptions=(DataLoaderExhausted, StopIteration),
+        )
+
+    def load_checkpoint(self, local_global_step_folder: str | None, global_steps: int) -> dict:
+        """Reset lookahead state before restoring dataloader position.
+
+        Note: prompts already prefetched into lookahead ahead of the saved checkpoint step are dropped (not
+        duplicated) on resume.
+        """
+        # ``super().load_checkpoint()`` resets ``train_dataloader_it = None`` (or restores it), so clear any
+        # prefetched batches beforehand; lookahead initializes lazily on the first ``_next_train_batch()``.
+        self._reset_sandbox_lookahead()
+        return super().load_checkpoint(local_global_step_folder, global_steps)
+
+    def _raw_next_train_batch(self, num_prompts: int | None = None) -> TensorDict:
+        if num_prompts is None:
+            num_prompts = int(self.config.data.train_batch_size)
+        return super()._next_train_batch(num_prompts)
+
+    def _next_train_batch(self, num_prompts: int) -> TensorDict:
+        self._init_sandbox_lookahead()
+        lookahead = self._lookahead_batches
+        if lookahead is None:
+            return super()._next_train_batch(num_prompts)
+
+        # Drain every request (multi-batch warmup, full batch, or trickle 1..N watermark refill) sequentially
+        # through LookaheadBatches via a FIFO partial-batch buffer. This preserves strict prompt order, keeps
+        # steady-state trickle refills prewarmed, and records 1 handed-out entry per full train_batch_size.
+        parts: list[TensorDict] = []
+        remaining = num_prompts
+        while remaining > 0:
+            if self._partial_batch is None or self._partial_offset >= len(self._partial_batch):
+                try:
+                    self._partial_batch = lookahead.next_batch()
+                    self._partial_offset = 0
+                except (DataLoaderExhausted, StopIteration):
+                    if not parts:
+                        raise
+                    break
+
+            avail = len(self._partial_batch) - self._partial_offset
+            take = min(remaining, avail)
+            if self._partial_offset == 0 and take == len(self._partial_batch):
+                parts.append(self._partial_batch)
+                self._partial_batch = None
+                self._partial_offset = 0
+            else:
+                parts.append(self._partial_batch[self._partial_offset : self._partial_offset + take])
+                self._partial_offset += take
+                if self._partial_offset >= len(self._partial_batch):
+                    self._partial_batch = None
+                    self._partial_offset = 0
+            remaining -= take
+
+        batch = parts[0] if len(parts) == 1 else tu.concat_tensordict(parts)
+        # Stamp the dispatch step on prefetched batches so off-policy age is measured from dispatch, not prefetch.
+        tu.assign_non_tensor_data(batch, "global_steps", self.global_steps)
+        return batch
+
+    def materialize_sampleable(
+        self, global_steps: int, partition_id: str, sampleable_keys: set[str], batch_size: int
+    ) -> Any:
+        batch = super().materialize_sampleable(global_steps, partition_id, sampleable_keys, batch_size)
+        if partition_id == "train" and self._lookahead_batches is not None:
+            self._lookahead_batches.finish_oldest()
+        return batch
+
+    def shutdown(self) -> None:
+        try:
+            super().shutdown()
+        finally:
+            self._reset_sandbox_lookahead()
 
 
 def register_deepswe_trainers() -> None:
