@@ -77,3 +77,21 @@ bash recipe/retool/run_qwen2-32b_ppo.sh
 After 250 steps, validation metrics:
 - val-core/aime_2025/acc/mean@30: 0.55
 - val-aux/num_turns/mean: 8.3
+
+### Code execution with BlinkVM
+
+The RL scripts run the model's code through the tool in `actor_rollout_ref.rollout.multi_turn.tool_config_path`. [`blinkvm_tool_config.yaml`](blinkvm_tool_config.yaml) runs it in hosted [BlinkVM](https://blinkvm.dev) sandboxes, so there is no code execution service to deploy.
+
+```bash
+pip install blinkvm
+export BLINK_SANDBOX_API_KEY="..."  # must also be set in the Ray workers' environment
+
+bash recipe/retool/run_qwen2-32b_dapo.sh \
+    actor_rollout_ref.rollout.multi_turn.tool_config_path=recipe/retool/blinkvm_tool_config.yaml
+```
+
+- Each tool call runs in a new `code-interpreter-v1` sandbox (Python with numpy, scipy, pandas) that is deleted after the call, so nothing carries over between calls. Internet access is off by default (`allow_internet_access`).
+- The model gets stdout followed by stderr, then the traceback if the code raised. Code that runs longer than `default_timeout` seconds ends with `TimeoutError: Code execution timed out.`
+- `rate_limit` caps the sandboxes each agent loop worker keeps open at once. When the team is at its sandbox limit, create backs off and retries up to `create_retries` times. A sandbox that is not deleted expires after `sandbox_timeout` seconds.
+
+Its tests need no GPU or network. Run them from the verl root: `pytest recipe/retool/tests/test_blinkvm_sandbox_tool.py`.
