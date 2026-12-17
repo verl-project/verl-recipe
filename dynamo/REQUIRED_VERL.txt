@@ -1,6 +1,7 @@
-# Dynamo rollout backend (vLLM + SGLang engines) — tested core verl commit.
-# The launchers pass trainer.use_v1=False, which does not exist on older commits.
+# Dynamo rollout backend (vLLM 0.34.0 + SGLang 0.5.20+, ai-dynamo 1.7.0+).
+# Compatible with both verl v0.10.0 (769b3e60) and post-PR #8978 verl main (a36088ec+)
+# via _verl_compat.py; runs V1 trainer (sync / colocate_async / separate_async).
 UPSTREAM=https://github.com/verl-project/verl.git
 MODE=pinned_commit
-COMMIT=6cbca9ce7208100d11b4d1b06eccf098cc9e76aa
-PIP_INSTALL=pip install verl@git+https://github.com/verl-project/verl.git@6cbca9ce7208100d11b4d1b06eccf098cc9e76aa
+COMMIT=769b3e600203af5257caad7b7cdb4588b75e4e2e
+PIP_INSTALL=pip install verl==0.10.0

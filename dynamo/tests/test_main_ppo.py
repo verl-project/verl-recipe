@@ -1,4 +1,5 @@
 # Copyright 2026 Bytedance Ltd. and/or its affiliates
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -11,6 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+
 """Exercise recipe composition through verl's native entry point."""
 
 from pathlib import Path
@@ -22,17 +24,17 @@ from verl.trainer import main_ppo
 
 RECIPE_ROOT = Path(__file__).resolve().parents[1]
 PRESETS = [
-    ("dynamo_trainer", False, None),
-    ("dynamo_trainer_v1_colocate", True, "colocate_async"),
-    ("dynamo_trainer_v1_colocate_sglang", True, "colocate_async"),
-    ("dynamo_trainer_v1_separate", True, "separate_async"),
+    ("dynamo_trainer_v1_colocate_sync", "sync"),
+    ("dynamo_trainer_v1_colocate_sync_sglang", "sync"),
+    ("dynamo_trainer_v1_colocate", "colocate_async"),
+    ("dynamo_trainer_v1_colocate_sglang", "colocate_async"),
+    ("dynamo_trainer_v1_separate", "separate_async"),
 ]
 
 
-@pytest.mark.parametrize("name,use_v1,mode", PRESETS)
+@pytest.mark.parametrize("name,mode", PRESETS)
 @pytest.mark.parametrize("registry_source", ["default", "override"])
-def test_presets_compose_with_worker_registration(name, use_v1, mode, registry_source, monkeypatch, tmp_path):
-    # Work outside the verl checkout: imports must use Hydra's package searchpath.
+def test_presets_compose_with_worker_registration(name, mode, registry_source, monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("VERL_USE_EXTERNAL_MODULES", raising=False)
     expected = "recipe.dynamo.register"
@@ -44,9 +46,6 @@ def test_presets_compose_with_worker_registration(name, use_v1, mode, registry_s
         config = compose(config_name=name, overrides=overrides)
     assert config.ray_kwargs.ray_init.runtime_env.env_vars.VERL_USE_EXTERNAL_MODULES == expected
 
-    # Exercise the native runner through its actual Ray handoff. Merely reading
-    # an OmegaConf property resolves it, but to_container defaults to resolve=False.
-    # An oc.env interpolation would reach Ray as literal ${...} and break imports.
     class ReachedRayInit(Exception):
         pass
 
@@ -64,13 +63,9 @@ def test_presets_compose_with_worker_registration(name, use_v1, mode, registry_s
     worker_env = received["runtime_env"]["env_vars"]
     assert worker_env["VERL_USE_EXTERNAL_MODULES"] == expected
     assert worker_env["EXISTING"] == "kept"
-    if use_v1:
-        assert worker_env["TRANSFER_QUEUE_ENABLE"] == "1"
-    assert config.trainer.use_v1 is use_v1
+    assert worker_env["TRANSFER_QUEUE_ENABLE"] == "1"
+    assert config.trainer.use_v1 is True
     assert config.actor_rollout_ref.rollout.name == "dynamo"
-    if use_v1:
-        assert config.trainer.v1.trainer_mode == mode
-        assert config.actor_rollout_ref.rollout.agent.agent_loop_manager_class is None
-        assert config.transfer_queue.enable
-    else:
-        assert config.actor_rollout_ref.rollout.agent.agent_loop_manager_class.endswith("DynamoAgentLoopManager")
+    assert config.trainer.v1.trainer_mode == mode
+    assert config.actor_rollout_ref.rollout.agent.agent_loop_manager_class is None
+    assert config.transfer_queue.enable
