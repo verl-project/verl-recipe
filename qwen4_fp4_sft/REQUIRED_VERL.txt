@@ -1,0 +1,5 @@
+UPSTREAM=https://github.com/verl-project/verl.git
+MODE=pinned_commit
+COMMIT=35065c5b1ecb5278f967ea33c8e4a4b99ec63ea3
+PIP_INSTALL=pip install --no-deps verl@git+https://github.com/verl-project/verl.git@35065c5b1ecb5278f967ea33c8e4a4b99ec63ea3
+NOTES=Use the isolated text-only requirements in this recipe first. The default upstream Transformers pin predates the Qwen4 implementation.
