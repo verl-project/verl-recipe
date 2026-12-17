@@ -1,13 +1,12 @@
 #!/usr/bin/env bash
 set -xeuo pipefail
 
-# One-GPU V1 colocate_async smoke for the Dynamo rollout path.
+# One-GPU V1 colocate_async smoke for the Dynamo vLLM rollout path.
 #
-# Unlike smoke_vllm_generate.sh (val-only), this runs REAL training steps to
-# exercise the full colocate_async choreography per step:
+# Runs real training steps to exercise the full colocate_async choreography per step:
 #   on_sample_end: abort_all_requests (vLLM pause) -> sleep (free weights+KV)
 #   train step
-#   on_step_end:   update_weights (CUDA-IPC) -> resume_generation
+#   on_step_end:   update_weights (1-hop vllm_ipc) -> resume_generation
 #
 # Requires: verl >= REQUIRED_VERL.txt pin (V1 trainer), TransferQueue
 # (pip install TransferQueue), and the recipe mounted as recipe/dynamo under
