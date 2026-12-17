@@ -259,6 +259,15 @@ for _opt_var in \
     AGENT_OVERRIDES+=("++ray_kwargs.ray_init.runtime_env.env_vars.${_opt_var}='${!_opt_var}'")
   fi
 done
+# Opt-in dataloader-side sandbox lookahead for verl#8978+ StreamingDataloader (set =1 to enable).
+# On verl#8978+, trainer-side lookahead is disabled unless VERL_SANDBOX_LOOKAHEAD_CUSTOM_SAMPLER=1 is set.
+_custom_sampler="${VERL_SANDBOX_LOOKAHEAD_CUSTOM_SAMPLER:-}"
+if [[ "${_custom_sampler,,}" =~ ^(1|true|yes)$ ]]; then
+  AGENT_OVERRIDES+=(
+    "++trainer.v1.sampler.custom_sampler.path=pkg://${DEEPSWE_MODULE}"
+    "++trainer.v1.sampler.custom_sampler.name=DeepSWEStreamingDataloaderAsync"
+  )
+fi
 
 OPTIMIZATION_OVERRIDES=(
   "++ray_kwargs.ray_init.runtime_env.env_vars.TPU_MOE_SKIP_PADDED_TOKENS='${TPU_MOE_SKIP_PADDED_TOKENS}'"
