@@ -28,6 +28,13 @@ from recipe.fully_async_policy.detach_utils import (
     prepare_single_generation_data,
     safe_create_task,
 )
+from recipe.fully_async_policy.group_filter import (
+    NormalizedRewardRangeConfig,
+    NormalizedRewardThresholdConfig,
+    accepts_normalized_range,
+    accepts_pass_rate,
+    normalized_success_labels,
+)
 from recipe.fully_async_policy.message_queue import MessageQueueClient
 from recipe.separation.ray_trainer import SeparateRayPPOTrainer
 
@@ -345,6 +352,35 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
         self.tokenizer = tokenizer
         self.processor = processor
         self.config = config
+        self.pass_rate_range = config.async_training.get("pass_rate_range")
+        if self.pass_rate_range is not None:
+            if (
+                len(self.pass_rate_range) != 2
+                or any(type(bound) not in (int, float) for bound in self.pass_rate_range)
+                or not 0 <= self.pass_rate_range[0] <= self.pass_rate_range[1] <= 1
+            ):
+                raise ValueError("pass_rate_range must contain inclusive bounds with 0 <= low <= high <= 1")
+        range_config = config.async_training.get("normalized_reward_range")
+        if range_config is not None and self.pass_rate_range is not None:
+            raise ValueError("Choose either pass_rate_range or normalized_reward_range")
+        self.normalized_reward_range = NormalizedRewardRangeConfig(**range_config) if range_config is not None else None
+        threshold_config = config.async_training.get("normalized_reward_threshold")
+        if threshold_config is not None and self.pass_rate_range is None:
+            raise ValueError("normalized_reward_threshold requires pass_rate_range")
+        self.normalized_reward_threshold = (
+            NormalizedRewardThresholdConfig(**threshold_config) if threshold_config is not None else None
+        )
+        if (self.pass_rate_range is not None or self.normalized_reward_range is not None) and config.async_training.get(
+            "use_dynamic_resource_scheduling",
+            False,
+        ):
+            raise ValueError("Group filtering does not support dynamic resource scheduling")
+        if self._uses_group_accounting():
+            self.filtered_groups = 0
+            self.pending_group_ids = set()
+            self.window_used = 0
+            self.accounting_lock = asyncio.Lock()
+            self.accounting_failed = False
         self.hybrid_engine = config.actor_rollout_ref.hybrid_engine
 
         assert not self.hybrid_engine
@@ -597,12 +633,19 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
         Returns timing_raw dictionary for metrics.
         """
         async with self.lock:
-            self.paused = False
-            # Wake the drain loop in _processor_worker so it can exit early and resume submitting
-            # new samples to idle replicas instead of waiting for long-tail in-flight tasks.
-            self._resume_event.set()
-            # every time param change, reset staleness_samples
-            self.staleness_samples = len(self.active_tasks) + await self.message_queue_client.get_queue_size()
+            if self._uses_group_accounting():
+                async with self.accounting_lock:
+                    if self.accounting_failed:
+                        raise RuntimeError("Rollout queue handoff failed; cannot resume")
+                    queue_size = await self.message_queue_client.get_queue_size()
+                    # Groups consumed before this sync no longer occupy the new window.
+                    self.window_used = len(self.pending_group_ids) + queue_size
+                self.paused = False
+                self._resume_event.set()
+            else:
+                self.paused = False
+                self._resume_event.set()
+                self.staleness_samples = len(self.active_tasks) + await self.message_queue_client.get_queue_size()
             timing_raw = {}
             rollout_version_time = max(time.time() - self.step_start_time, 1e-6)
             if self.idle_start_time > self.step_start_time:
@@ -626,7 +669,7 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
 
             print(
                 f"[FullyAsyncRollouter][Public][reset_staleness] "
-                f"reset staleness_samples to: {self.staleness_samples} "
+                f"reset staleness_samples to: {self._window_occupancy()} "
                 f"idle_ratio: {timing_raw['fully_async/rollouter/idle_ratio']:.4f} "
                 f"step_generated_samples(this_step): {timing_raw['fully_async/rollouter/step_generated_samples']} "
                 f"rollout_resource_utilization: "
@@ -857,7 +900,11 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
 
     # Add samples to the pending_queue
     async def _feed_samples(self):
-        continuous_iterator = self._create_continuous_iterator()
+        continuous_iterator = (
+            self._create_continuous_iterator()
+            if not self._uses_group_accounting() or self.global_steps <= self.total_rollout_steps
+            else ()
+        )
 
         for epoch, batch_dict in continuous_iterator:
             # Similar to _prepare_generate_batch: Separate data
@@ -899,10 +946,61 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
         max_concurrent = self.max_concurrent_samples if self.max_concurrent_samples is not None else 0
         self._active_count_history.append((time.time(), len(self.active_tasks), max_concurrent))
 
+    def _uses_group_accounting(self):
+        return self.pass_rate_range is not None or self.normalized_reward_range is not None
+
+    async def _reject_group(self, rollout_sample):
+        async with self.accounting_lock:
+            self.pending_group_ids.remove(rollout_sample.sample_id)
+            self.window_used -= 1
+            self.filtered_groups += 1
+            self.processed_sample_count += 1
+        self.paused = False
+        self._resume_event.set()
+        return False
+
+    def _window_occupancy(self):
+        return self.window_used if self._uses_group_accounting() else self.staleness_samples
+
+    def _on_filtered_group_done(self, task):
+        # Record completion even while dispatch is waiting for a window slot.
+        # Keep failed or cancelled tasks until the processor propagates their result.
+        if not task.cancelled() and task.exception() is None:
+            self.active_tasks.discard(task)
+            self._record_active_count()
+        self._resume_event.set()
+
+    async def _dispatch_filtered_group(self, rollout_sample):
+        while True:
+            async with self.lock:
+                async with self.accounting_lock:
+                    if self.accounting_failed:
+                        raise RuntimeError("Rollout queue handoff failed; dispatch stopped")
+                    for task in self.active_tasks:
+                        if task.done():
+                            task.result()
+                    if not self.paused and self.window_used < self.max_required_samples:
+                        self.pending_group_ids.add(rollout_sample.sample_id)
+                        self.window_used += 1
+                        task = safe_create_task(
+                            self._process_single_sample_streaming(rollout_sample),
+                            name=rollout_sample.sample_id,
+                            task_set=self.active_tasks,
+                        )
+                        task.add_done_callback(self._on_filtered_group_done)
+                        self._record_active_count()
+                        return
+                    if not self.pending_group_ids and self.idle_start_time <= self.step_start_time:
+                        self.idle_start_time = time.time()
+                    self._resume_event.clear()
+            await self._resume_event.wait()
+
     async def _processor_worker(self):
         """
         Streaming worker coroutines, a sample is submitted for processing without waiting for batches
         """
+        if self._uses_group_accounting():
+            return await self._filtered_processor_worker()
         while True:
             if self.paused or await self._should_pause_generation():
                 print(
@@ -988,6 +1086,52 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
                 )
                 self._record_active_count()
 
+    async def _filtered_processor_worker(self):
+        """
+        Streaming worker coroutines, a sample is submitted for processing without waiting for batches
+        """
+        while True:
+            rollout_sample = await self.pending_queue.get()
+            self.pending_queue.task_done()
+            while self.active_tasks and (
+                rollout_sample is None or len(self.active_tasks) >= self.max_concurrent_samples
+            ):
+                done, _ = await asyncio.wait(self.active_tasks, return_when=asyncio.FIRST_COMPLETED)
+                async with self.lock:
+                    self.active_tasks.difference_update(done)
+                    self._record_active_count()
+                for task in done:
+                    task.result()
+            if rollout_sample is None:
+                return
+            if self.max_concurrent_samples <= 0:
+                raise ValueError("Rollout requires positive concurrent sample capacity")
+            await self._dispatch_filtered_group(rollout_sample)
+
+    def _accepts_reward_group(self, outputs, expected_group_size):
+        if (self.pass_rate_range is not None or self.normalized_reward_range is not None) and sum(
+            len(output) for output in outputs
+        ) != expected_group_size:
+            raise ValueError("Reward filtering received an unexpected group size")
+        if self.pass_rate_range is not None and self.normalized_reward_threshold is None:
+            accuracy = np.concatenate([np.atleast_1d(output.non_tensor_batch.get("acc")) for output in outputs])
+            return accepts_pass_rate(accuracy, expected_group_size, *self.pass_rate_range)
+        if self.normalized_reward_range is not None or self.normalized_reward_threshold is not None:
+            scores = []
+            for output in outputs:
+                rewards = output.batch.get("rm_scores")
+                if rewards is None or rewards.ndim != 2 or rewards.shape[0] != len(output):
+                    raise ValueError("Range filtering requires two-dimensional rm_scores for every response")
+                if rewards.is_complex() or rewards.dtype == torch.bool:
+                    raise ValueError("Range filtering requires real-valued rm_scores")
+                scores.append(rewards.detach().to(dtype=torch.float64).sum(dim=-1).cpu().numpy())
+            values = np.concatenate(scores)
+            if self.normalized_reward_threshold is not None:
+                accuracy = normalized_success_labels(values, expected_group_size, self.normalized_reward_threshold)
+                return accepts_pass_rate(accuracy, expected_group_size, *self.pass_rate_range)
+            return accepts_normalized_range(values, expected_group_size, self.normalized_reward_range)
+        return True
+
     async def _process_single_sample_streaming(self, rollout_sample: RolloutSample):
         """Process a single sample streamingly"""
         # Calling asynchronous generation methods
@@ -996,17 +1140,34 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
             [f"uid_{rollout_sample.sample_id}"] * len(rollout_sample.full_batch), dtype=object
         )
         ret = await self.async_rollout_manager.generate_sequences_single(rollout_sample.full_batch)
-
-        rollout_sample.full_batch = ret
-        # Re-set uid on output — agent loop worker returns a new DataProto without the input's non_tensor_batch
-        rollout_sample.full_batch.non_tensor_batch["uid"] = np.array(
-            [f"uid_{rollout_sample.sample_id}"] * len(rollout_sample.full_batch), dtype=object
+        if self._uses_group_accounting() and not self._accepts_reward_group(
+            [ret], self.config.actor_rollout_ref.rollout.n
+        ):
+            return await self._reject_group(rollout_sample)
+        ret.non_tensor_batch["uid"] = np.array(
+            [f"uid_{rollout_sample.sample_id}"] * len(ret),
+            dtype=object,
         )
+        rollout_sample.full_batch = ret
         rollout_sample.rollout_status = await self.get_statistics()
 
-        success = await self.message_queue_client.put_sample(
-            sample=ray.cloudpickle.dumps(rollout_sample),
-        )
+        if self._uses_group_accounting():
+            async with self.accounting_lock:
+                try:
+                    success = await self.message_queue_client.put_sample(
+                        sample=ray.cloudpickle.dumps(rollout_sample),
+                    )
+                except BaseException:
+                    # The remote write may have succeeded. Keep the reservation and stop dispatch.
+                    self.accounting_failed = True
+                    self._resume_event.set()
+                    raise
+                # Hold the lock through the queue acknowledgement so reset cannot count the group twice.
+                self.pending_group_ids.remove(rollout_sample.sample_id)
+        else:
+            success = await self.message_queue_client.put_sample(
+                sample=ray.cloudpickle.dumps(rollout_sample),
+            )
         if success:
             self.total_generated_samples += 1
             self._step_generated_samples += 1
@@ -1050,28 +1211,47 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
 
             await self.pending_queue.join()
             print("[FullyAsyncRollouter] pending_queue joined")
+            if self._uses_group_accounting():
+                await self.message_queue_client.put_sample(sample=None)
 
         except Exception as e:
             print(f"[FullyAsyncRollouter] Streaming process exception: {e}")
             raise e
 
         finally:
-            if self.feed_task and not self.feed_task.done():
-                self.feed_task.cancel()
-                await asyncio.gather(self.feed_task, return_exceptions=True)
-
-            if self.processor_task and not self.processor_task.done():
-                self.processor_task.cancel()
-                await asyncio.gather(self.processor_task, return_exceptions=True)
-
-            self.feed_task = None
-            self.processor_task = None
-
-            # Send a finish signal
-            await self.message_queue_client.put_sample(sample=None)
-
-            async with self.lock:
+            if self._uses_group_accounting():
                 self.running = False
+                owned_tasks = list(self.active_tasks)
+                for task in (self.feed_task, self.processor_task):
+                    if task is not None:
+                        owned_tasks.append(task)
+                for task in owned_tasks:
+                    if not task.done():
+                        task.cancel()
+                results = await asyncio.gather(*owned_tasks, return_exceptions=True)
+                for result in results:
+                    if isinstance(result, Exception):
+                        print(f"[FullyAsyncRollouter] Task ended with error during cleanup: {result}")
+                self.active_tasks.clear()
+                self.feed_task = None
+                self.processor_task = None
+            else:
+                if self.feed_task and not self.feed_task.done():
+                    self.feed_task.cancel()
+                    await asyncio.gather(self.feed_task, return_exceptions=True)
+
+                if self.processor_task and not self.processor_task.done():
+                    self.processor_task.cancel()
+                    await asyncio.gather(self.processor_task, return_exceptions=True)
+
+                self.feed_task = None
+                self.processor_task = None
+
+                # Send a finish signal
+                await self.message_queue_client.put_sample(sample=None)
+
+                async with self.lock:
+                    self.running = False
 
     async def fit(self):
         """
@@ -1094,19 +1274,25 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
         generation_task = safe_create_task(self._streaming_generation_main(), name="generation_task")
         monitor_task = safe_create_task(self._async_monitor_loop(), name="monitor_task")
 
+        filtered = self._uses_group_accounting()
         try:
             # Run build and monitoring tasks concurrently
-            await asyncio.gather(generation_task, monitor_task, return_exceptions=True)
+            await asyncio.gather(generation_task, monitor_task, return_exceptions=not filtered)
         except Exception as e:
             print(f"[FullyAsyncRollouter] Asynchronous task execution error: {e}")
+            if filtered:
+                raise
         finally:
+            if filtered:
+                self.running = False
             if not generation_task.done():
                 generation_task.cancel()
             if not monitor_task.done():
                 monitor_task.cancel()
-
-            # Wait for the task to complete
-            await asyncio.gather(generation_task, monitor_task, return_exceptions=True)
+            results = await asyncio.gather(generation_task, monitor_task, return_exceptions=True)
+            for result in results if filtered else ():
+                if isinstance(result, Exception):
+                    print(f"[FullyAsyncRollouter] Child task ended with error: {result}")
 
         print("[FullyAsyncRollouter] Rollouter fit completed")
 
@@ -1141,6 +1327,8 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
 
     async def _should_pause_generation(self) -> bool:
         """Determine whether the build should be paused"""
+        if self._uses_group_accounting() and self.accounting_failed:
+            raise RuntimeError("Rollout queue handoff failed; generation stopped")
         queue_stats = await self.message_queue_client.get_statistics()
         queue_size = queue_stats["queue_size"]
 
@@ -1152,12 +1340,13 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
                 )
             return True
 
-        if self.staleness_samples >= self.max_required_samples:
+        if self._window_occupancy() >= self.max_required_samples:
             if not self.paused:
                 print(
                     "[FullyAsyncRollouter][ShouldPause] "
                     f"due to "
-                    f"staleness_samples {self.staleness_samples} >= max_required_samples {self.max_required_samples} "
+                    f"staleness_samples {self._window_occupancy()} >= "
+                    f"max_required_samples {self.max_required_samples} "
                 )
             return True
 
@@ -1173,7 +1362,7 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
             "monitor/queue/mq_queue_size": queue_stats["queue_size"],
             # counting stats
             "count/total_generated_samples": self.total_generated_samples,
-            "count/staleness_samples": self.staleness_samples,
+            "count/staleness_samples": self._window_occupancy(),
             "count/dropped_stale_samples": self.dropped_stale_samples,
             # static stats
             "static/max_required_samples": self.max_required_samples,
@@ -1183,6 +1372,8 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
             "static/max_concurrent_samples": self.max_concurrent_samples,
         }
 
+        if self._uses_group_accounting():
+            stats["count/filtered_groups"] = self.filtered_groups
         return stats
 
     # -------------------------------------------------------------------------

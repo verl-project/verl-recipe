@@ -8,6 +8,10 @@ defaults:
 
 async_training:
 
+  pass_rate_range: null
+  normalized_reward_threshold: null
+  normalized_reward_range: null
+
   # Maximum samples staleness threshold
   staleness_threshold: 0.1
 
