@@ -1,0 +1,33 @@
+# Daytona v2 code interpreter; use as actor_rollout_ref.rollout.multi_turn.tool_config_path.
+# Needs `pip install 'daytona>=2.12,<3'`, DAYTONA_V2_API_URL and DAYTONA_API_KEY.
+# verl creates one sandbox per tool call, so live sandboxes follow rollout concurrency, not rate_limit.
+tools:
+  - class_name: "recipe.retool.daytona_sandbox_tool.CustomDaytonaSandboxTool"
+    config:
+      rate_limit: 32
+      enable_global_rate_limit: true
+      create_timeout: 60
+      default_timeout: 30
+      delete_timeout: 60
+      auto_stop_interval: 15
+      auto_delete_interval: 30
+      name_prefix: "verl-daytona"
+      language: "python"
+      api_version: "v2"
+      # Image name or img_... id with Python, e.g. image: "python:3.12-slim". Required unless the
+      # Daytona v2 deployment configures a default image; otherwise create fails with BadRequestError.
+      image: null
+      type: native
+
+    tool_schema:
+      type: "function"
+      function:
+        name: "code_interpreter"
+        description: "A tool for executing Python code."
+        parameters:
+          type: "object"
+          properties:
+            code:
+              type: "string"
+              description: "The code to execute."
+          required: ["code"]
