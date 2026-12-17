@@ -294,10 +294,10 @@ def compute_score(data_source: str, solution_str: str, ground_truth: str, extra_
         logger.warning(f" [WARNING] Chat completion request failed: {e}")
         return 0.0
 
-    # Parse LLM judge response
-    if re.search(r"\bCORRECT\b", response, re.IGNORECASE):
+    # Only accept the single-word verdict requested in the judge prompt.
+    if re.fullmatch("CORRECT", response, re.IGNORECASE):
         acc_reward = 1.0
-    elif re.search(r"\bINCORRECT\b", response, re.IGNORECASE):
+    elif re.fullmatch("INCORRECT", response, re.IGNORECASE):
         acc_reward = 0.0
     else:
         logger.warning(
