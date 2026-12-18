@@ -39,6 +39,8 @@ class TPRSelfAttention(SelfAttention):
     bypasses only Megatron/MindSpeed's core-attention wrapper.
     """
 
+    tpr_state_type: str = "kv"
+
     def forward(
         self,
         hidden_states: Tensor,
@@ -118,15 +120,7 @@ class TPRSelfAttention(SelfAttention):
         q_pos_emb, k_pos_emb = _as_rotary_pair(context.suffix_rotary_pos_emb)
         # A sharded backend receives rank-local RoPE that was already sliced
         # by SegmentExecutor; passing cp_group here would shard it a second time.
-        cp_group = None if context.attention_backend is not None else getattr(self.pg_collection, "cp", None)
-        rope_kwargs = {
-            "config": self.config,
-            "cu_seqlens": None,
-            "mscale": getattr(self, "_yarn_concentration_factor", 1.0),
-            "cp_group": cp_group,
-        }
-        query = apply_rotary_pos_emb(query, q_pos_emb, **rope_kwargs)
-        new_key = apply_rotary_pos_emb(new_key, k_pos_emb, **rope_kwargs)
+        query, new_key = self._apply_tree_rotary(query, new_key, q_pos_emb, k_pos_emb, context)
 
         if context.attention_backend is not None:
             core_attn_out = context.attention_backend.attention(
@@ -162,6 +156,39 @@ class TPRSelfAttention(SelfAttention):
             core_attn_out = self._apply_output_gate(core_attn_out, gate)
         output = apply_module(self.linear_proj)(core_attn_out)
         return output
+
+    def _apply_tree_rotary(
+        self,
+        query: Tensor,
+        new_key: Tensor,
+        q_pos_emb: Tensor,
+        k_pos_emb: Tensor,
+        context: TPRAttentionContext,
+    ) -> tuple[Tensor, Tensor]:
+        """Apply Megatron rotary embeddings to one segment's query and key.
+
+        Args:
+            query: Segment query after the QKV projection and GQA reshaping.
+            new_key: Segment key after the QKV projection and GQA reshaping.
+            q_pos_emb: Query rotary embedding for the segment.
+            k_pos_emb: Key rotary embedding for the segment.
+            context: Context of the forward that is running.
+
+        Returns:
+            The rotated query and key, in that order.
+        """
+
+        cp_group = None if context.attention_backend is not None else getattr(self.pg_collection, "cp", None)
+        rope_kwargs = {
+            "config": self.config,
+            "cu_seqlens": None,
+            "mscale": getattr(self, "_yarn_concentration_factor", 1.0),
+            "cp_group": cp_group,
+        }
+        return (
+            apply_rotary_pos_emb(query, q_pos_emb, **rope_kwargs),
+            apply_rotary_pos_emb(new_key, k_pos_emb, **rope_kwargs),
+        )
 
     def _validate_tree_forward(
         self,

@@ -32,6 +32,8 @@ from typing import Protocol
 import torch
 from torch import Tensor
 
+from .gdn_state import GDNLayerState
+
 KVPair = tuple[Tensor, Tensor]
 RotaryPosEmb = Tensor | tuple[Tensor, Tensor]
 
@@ -125,7 +127,14 @@ class TPRAttentionContext:
     compact_new_kv: bool = False
     # CP1 SP may pad the physical suffix; suffix_length stays logical.
     local_physical_suffix_length: int | None = None
+    # A GDN segment continues from its direct parent's per-layer final state.
+    initial_gdn_states: Mapping[int, GDNLayerState] = field(default_factory=dict)
+    capture_gdn_final_state: bool = False
+    # Expected convolution-state dtype; the model's hidden dtype, so Push can
+    # reject a snapshot that would not feed back into the layer.
+    gdn_conv_dtype: torch.dtype | None = None
     _new_key_values: dict[int, KVPair] = field(default_factory=dict, init=False, repr=False)
+    _new_gdn_states: dict[int, GDNLayerState] = field(default_factory=dict, init=False, repr=False)
 
     def __post_init__(self) -> None:
         for name, value, minimum in (
@@ -141,9 +150,23 @@ class TPRAttentionContext:
                 raise ValueError("CP1 local physical suffix length cannot be shorter than its logical Segment")
         if not isinstance(self.compact_new_kv, bool):
             raise TypeError("compact_new_kv must be a bool")
+        if not isinstance(self.capture_gdn_final_state, bool):
+            raise TypeError("capture_gdn_final_state must be a bool")
+        if self.gdn_conv_dtype is not None and not isinstance(self.gdn_conv_dtype, torch.dtype):
+            raise TypeError(f"gdn_conv_dtype must be a torch.dtype or None, got {type(self.gdn_conv_dtype).__name__}")
         if self.prefix_length == 0:
             if self.past_key_values:
                 raise ValueError("past_key_values must be empty when prefix_length is 0")
+
+        if not isinstance(self.initial_gdn_states, Mapping):
+            raise TypeError(f"initial_gdn_states must be a mapping, got {type(self.initial_gdn_states).__name__}")
+        for layer_number, gdn_state in self.initial_gdn_states.items():
+            _validate_layer_number(layer_number)
+            if not isinstance(gdn_state, GDNLayerState):
+                raise TypeError(
+                    f"layer {layer_number} initial GDN state must be GDNLayerState, got {type(gdn_state).__name__}"
+                )
+        self.initial_gdn_states = MappingProxyType(dict(self.initial_gdn_states))
 
         backend = self.attention_backend
         if backend is not None:
@@ -182,6 +205,9 @@ class TPRAttentionContext:
 
         The no-grad Push context owns any KV compaction. Replay collectors
         must keep their gradient-carrying side outputs without compaction.
+        GDN state follows the same rule: a replay that dropped the initial
+        states would rerun the segment as a root and silently lose the
+        continuation, so the GDN fields are copied as-is.
         """
         return TPRAttentionContext(
             prefix_length=self.prefix_length,
@@ -191,6 +217,9 @@ class TPRAttentionContext:
             attention_backend=self.attention_backend,
             compact_new_kv=False,
             local_physical_suffix_length=self.local_physical_suffix_length,
+            initial_gdn_states=self.initial_gdn_states,
+            capture_gdn_final_state=self.capture_gdn_final_state,
+            gdn_conv_dtype=self.gdn_conv_dtype,
         )
 
     @property
@@ -227,6 +256,43 @@ class TPRAttentionContext:
 
     def assert_new_kv_layers(self, expected_layer_numbers: Iterable[int]) -> None:
         _assert_layers(self._new_key_values, expected_layer_numbers, kind="KV")
+
+    @property
+    def new_gdn_states(self) -> Mapping[int, GDNLayerState]:
+        """This forward's recorded per-layer final states, read-only."""
+
+        return MappingProxyType(self._new_gdn_states)
+
+    def get_initial_gdn_state(self, layer_number: int) -> GDNLayerState | None:
+        """The direct parent's final state for ``layer_number``, or ``None`` for a root.
+
+        A GDN layer can only continue from the same layer's parent state. Raising
+        on a missing layer keeps a mis-classified decoder from silently rerunning
+        the segment from a fresh state.
+        """
+        _validate_layer_number(layer_number)
+        if not self.initial_gdn_states:
+            return None
+        try:
+            return self.initial_gdn_states[layer_number]
+        except KeyError as exc:
+            raise KeyError(f"missing initial GDN state for layer {layer_number}") from exc
+
+    def set_new_gdn_state(self, layer_number: int, state: GDNLayerState) -> None:
+        """Record this forward's final state for ``layer_number`` exactly once."""
+        _validate_layer_number(layer_number)
+        if not isinstance(state, GDNLayerState):
+            raise TypeError(f"layer {layer_number} new GDN state must be GDNLayerState, got {type(state).__name__}")
+        if not self.capture_gdn_final_state:
+            raise RuntimeError(
+                f"layer {layer_number} cannot record a GDN final state when capture_gdn_final_state is False"
+            )
+        if layer_number in self._new_gdn_states:
+            raise RuntimeError(f"new GDN state for layer {layer_number} was already recorded")
+        self._new_gdn_states[layer_number] = state
+
+    def assert_new_gdn_layers(self, expected_layer_numbers: Iterable[int]) -> None:
+        _assert_layers(self._new_gdn_states, expected_layer_numbers, kind="GDN")
 
 
 _CURRENT: ContextVar[TPRAttentionContext | None] = ContextVar("tpr_attention_context", default=None)
