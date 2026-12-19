@@ -1,0 +1,5 @@
+MODE=pinned_tag
+UPSTREAM=https://github.com/verl-project/verl.git
+TAG=v0.10.0
+COMMIT=769b3e600203af5257caad7b7cdb4588b75e4e2e
+PIP_INSTALL=pip install verl@git+https://github.com/verl-project/verl.git@v0.10.0
