@@ -169,6 +169,8 @@ class CustomDaytonaSandboxTool(BaseTool):
             raise ValueError("api_version='v2' takes an `image`, not a `snapshot`")
         if self._api_version == "v0" and self._image:
             raise ValueError("api_version='v0' takes a `snapshot`, not an `image`")
+        if self._api_version == "v2" and int(self._auto_delete_interval * 60) < 1:
+            raise ValueError("api_version='v2' needs a positive auto_delete_interval, the sandbox lifetime in minutes")
         self._language = config.get("language", "python")
         self._env_vars = dict(config.get("env_vars") or {})
         self._semaphore = asyncio.Semaphore(self.rate_limit) if config.get("enable_global_rate_limit", True) else None
@@ -221,13 +223,15 @@ class CustomDaytonaSandboxTool(BaseTool):
         """Create a started v2 sandbox, deleting whatever a failed or unfinished create left behind."""
         from daytona.v2 import SandboxCreateConnectionError, SandboxCreateRequestTimeoutError
 
-        idle_seconds = int(self._auto_stop_interval * 60)
-        lifecycle = {"idle_expiry_seconds": idle_seconds, "on_idle_timeout": "delete"} if idle_seconds else None
+        # Left out, timeout_seconds falls back to the project's default or the platform's 300 s.
+        lifecycle = {"timeout_seconds": int(self._auto_delete_interval * 60), "on_timeout": "delete"}
+        if idle_seconds := int(self._auto_stop_interval * 60):
+            lifecycle |= {"idle_expiry_seconds": idle_seconds, "on_idle_timeout": "delete"}
         create_args = {
             "name": name,
             "env": self._env_vars or None,
             "labels": labels,
-            **({"lifecycle_policy": lifecycle} if lifecycle else {}),
+            "lifecycle_policy": lifecycle,
             # The full instance id, not the name-derived key, so short-name collisions never share a sandbox.
             "idempotency_key": instance_id,
             "wait_seconds": int(self._create_timeout),
@@ -247,7 +251,7 @@ class CustomDaytonaSandboxTool(BaseTool):
         return sandbox
 
     async def _delete_v2_committed(self, create_args: dict[str, Any]) -> None:
-        """Best-effort delete of a sandbox a failed create may have committed; idle expiry is the backstop.
+        """Best-effort delete of a sandbox a failed create may have committed; the lifecycle policy is the backstop.
 
         Replaying the create with the same idempotency key and arguments returns that sandbox, as the SDK's
         SandboxCreateRequestTimeoutError prescribes; label search is eventually consistent and can miss it.
@@ -278,7 +282,9 @@ class CustomDaytonaSandboxTool(BaseTool):
 
         sandbox = self._sandboxes[instance_id]
         if self._api_version == "v2":
-            result = await self._rate_limited(sandbox.run_code(code, language="python", timeout=timeout, env=envs))
+            # The shared kernel's env is fixed when it starts, so a run with envs needs a throwaway kernel.
+            env_args = {"env": envs, "isolated": True} if envs else {}
+            result = await self._rate_limited(sandbox.run_code(code, language="python", timeout=timeout, **env_args))
             stdout, stderr = result.logs.stdout, result.logs.stderr
             ended_early = result.process.reason != "exited"
         else:

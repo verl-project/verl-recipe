@@ -9,6 +9,8 @@ tools:
       create_timeout: 60
       default_timeout: 30
       delete_timeout: 60
+      # Minutes. v2 deletes a sandbox auto_stop_interval after its last activity (0 turns this off)
+      # and auto_delete_interval after create, whatever its activity.
       auto_stop_interval: 15
       auto_delete_interval: 30
       name_prefix: "verl-daytona"

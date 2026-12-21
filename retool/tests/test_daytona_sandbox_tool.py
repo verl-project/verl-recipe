@@ -47,8 +47,13 @@ class FakeSandbox:
         self.state, self.error = "destroyed", None  # as the SDK's _observe_destroyed does
 
     async def run_code(self, code, **kwargs):  # v2 surface
+        from daytona.v2 import UnsupportedOperationError
+
         bind(self.real_cls.run_code, code, **kwargs)
         self.calls.append(("run_code", code, kwargs))
+        if kwargs.get("env") and not kwargs.get("isolated") and kwargs.get("context") is None:
+            # The live v2 API fixes the shared kernel's env when the kernel starts.
+            raise UnsupportedOperationError("env is fixed when the implicit kernel session is created")
         logs = SimpleNamespace(stdout="2\n", stderr="")
         return SimpleNamespace(logs=logs, results=(), error=self.run_error, process=self.process)
 
@@ -109,13 +114,42 @@ def test_v2_create_execute_release_round_trip(monkeypatch):
     assert image is None
     assert kwargs["idempotency_key"] == instance_id
     assert kwargs["labels"]["instance_id"] == instance_id
-    assert kwargs["lifecycle_policy"] == {"idle_expiry_seconds": 900, "on_idle_timeout": "delete"}
+    assert kwargs["lifecycle_policy"] == {
+        "timeout_seconds": 1800,
+        "on_timeout": "delete",
+        "idle_expiry_seconds": 900,
+        "on_idle_timeout": "delete",
+    }
     assert kwargs["wait_seconds"] == 60
-    assert sandbox.calls[0] == ("run_code", "print(1+1)", {"language": "python", "timeout": 30, "env": None})
+    assert sandbox.calls[0] == ("run_code", "print(1+1)", {"language": "python", "timeout": 30})
     assert sandbox.calls[1] == ("delete", {"timeout": 60})
     assert response.text == "2\n"
     assert metrics["daytona_api_version"] == "v2" and metrics["sandbox_id"] == "sb-1"
     assert tool._sandboxes == {} and tool._instance_dict == {}
+
+
+@needs_sdk2
+def test_v2_lifetime_is_capped_without_idle_expiry(monkeypatch):
+    tool = make_tool(api_version="v2", auto_stop_interval=0, auto_delete_interval=45)
+    _, seen = patch_v2(monkeypatch, tool)
+    asyncio.run(tool.create())
+    ((_, kwargs),) = seen["create"]
+    assert kwargs["lifecycle_policy"] == {"timeout_seconds": 2700, "on_timeout": "delete"}
+
+
+@needs_sdk2
+def test_v2_execute_with_envs_runs_in_an_isolated_kernel(monkeypatch):
+    tool = make_tool(api_version="v2")
+    sandbox, _ = patch_v2(monkeypatch, tool)
+
+    async def run():
+        instance_id, _ = await tool.create()
+        return await tool.execute(instance_id, {"code": "1+1", "envs": {"A": "1"}})
+
+    response, _, metrics = asyncio.run(run())
+    assert response.text == "2\n" and not metrics["had_error"]
+    run_kwargs = {"language": "python", "timeout": 30, "env": {"A": "1"}, "isolated": True}
+    assert sandbox.calls[0] == ("run_code", "print(1+1)", run_kwargs)
 
 
 @needs_sdk2
@@ -237,6 +271,7 @@ def test_cancelled_release_still_deletes(monkeypatch):
     "config, env, message",
     [
         ({"api_version": "v2", "snapshot": "s"}, {}, "takes an `image`"),
+        ({"api_version": "v2", "auto_delete_interval": -1}, {}, "positive auto_delete_interval"),
         ({"api_version": "v2", "api_url": "https://x"}, {}, "set DAYTONA_V2_API_URL"),
         ({"api_version": "v2"}, {"DAYTONA_API_URL": "https://staging.example"}, "set DAYTONA_V2_API_URL"),
         ({"api_version": "v2"}, {"DAYTONA_SERVER_URL": "https://staging.example"}, "ignores DAYTONA_SERVER_URL"),
