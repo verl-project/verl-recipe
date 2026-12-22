@@ -1,0 +1,22 @@
+defaults:
+  - ppo_trainer
+  - override model_engine: veomni
+  - _self_
+
+algorithm:
+  adv_estimator: grpo
+
+actor_rollout_ref:
+  actor:
+    _target_: logra.veomni_engine.LoGRAActorConfig
+    optim:
+      _target_: logra.veomni_engine.LoGRAOptimizerConfig
+      optimizer: logra
+      logra:
+        _target_: logra.veomni_engine.LoGRAConfig
+        rank: 128
+        target_modules: null
+
+hydra:
+  searchpath:
+    - pkg://verl.trainer.config
