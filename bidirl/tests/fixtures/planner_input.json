@@ -1,0 +1,8 @@
+{
+  "rollout_base_seconds": 64.0,
+  "rollout_tp_options": [1, 2, 4],
+  "synchronization_seconds": 0.5,
+  "total_devices": 8,
+  "trainer_base_seconds": 48.0,
+  "trainer_fsdp_options": [1, 2, 4]
+}

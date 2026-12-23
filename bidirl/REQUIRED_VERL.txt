@@ -1,0 +1,9 @@
+# BiDiRL is developed and verified against the unmodified public veRL v0.8.0 release.
+UPSTREAM=https://github.com/verl-project/verl.git
+MODE=pinned_tag
+TAG=v0.8.0
+COMMIT=7aed6b230776f963fa09509c10d9c3a767d1102c
+PIP_INSTALL=pip install "verl@git+https://github.com/verl-project/verl.git@7aed6b230776f963fa09509c10d9c3a767d1102c"
+GIT_SETUP=git clone https://github.com/verl-project/verl.git && cd verl && git checkout 7aed6b230776f963fa09509c10d9c3a767d1102c && pip install -e .
+RECIPE_FOLDER=bidirl
+NOTES=BiDiRL extends the public fully-async v0.8.0 runtime without patching veRL Core.
