@@ -143,6 +143,54 @@ else:
     raise ValueError(f"Invalid loss_agg_mode: {loss_agg_mode}")
 ```
 
+### Pre-filter rollout budget probe
+
+Before a longer training run, measure how many prompt groups have both correct and incorrect answers,
+and whether a larger response budget adds newly solved questions. On the recipe-compatible verl
+revision in [REQUIRED_VERL.txt](REQUIRED_VERL.txt), use `python -m recipe.dapo.main_dapo` for single-turn
+DAPO with the built-in `math_dapo` verifier. Add these overrides to that launch command:
+
+```bash
+data.max_response_length=8192 \
+actor_rollout_ref.rollout.response_length=8192 \
++trainer.rollout_preflight_data_dir=/path/to/new/preflight-dir
+```
+
+The opt-in export uses the standard rollout JSONL writer immediately before dynamic sampling. It
+includes rejected candidates, the prompt group ID, unpadded response token IDs, and binary `acc`
+separately from the possibly shaped reward. Use a fresh output directory for each capture.
+For a single candidate batch followed by one trainer step, set `trainer.total_training_steps=1` and
+`algorithm.filter_groups.enable=False`. Select a small training subset and ensure the rollout
+backend's context limit can accommodate both its prompts and the target response budget.
+
+Replay the saved candidates on a CPU with the same local tokenizer and the recipe's verl version:
+
+```bash
+python dapo/rollout_preflight.py /path/to/new/preflight-dir/batch_*/1.jsonl \
+  --tokenizer /path/to/rollout-tokenizer --rollouts-per-group 4
+```
+
+Set `--rollouts-per-group` to the capture's `actor_rollout_ref.rollout.n`. The default budgets are
+4,096 and 8,192 response tokens. Both verifier options default to `math-dapo`. Use
+`--rescore-verifier math-dapo-strict-boxed` to apply the built-in strict boxed-answer verifier
+at both budgets. Set `--capture-verifier` to the verifier that produced the recorded `acc` so the
+probe can check full-response scoring. Use `--capture-verifier unknown` when its identity is unknown.
+Select a single step's exports to compare one training checkpoint.
+
+`groups.observed` and `correct_responses.observed` use the original `acc` over complete groups before
+filtering. The `short` and `long` fields use the selected replay verifier. The report records both
+verifier presets, the capture consistency status and the number of full-response comparisons and
+disagreements between replay and original `acc`. Full-response checks cover responses that fit
+within the longer replay budget. Counts of correct responses and mixed groups use complete groups.
+`questions.net_new_correct` is the count of questions solved only at the longer budget minus the
+count solved only at the shorter budget. Each question is identified by its input text and ground
+truth, and counts as solved if any completion from a complete group is correct. Incomplete groups
+are reported separately. Ordinary post-filter text exports lack the fields required by this probe.
+
+The report measures the captured outputs. A configured response budget does not establish that
+every request reached it or explain why a request stopped. The result can guide a matched training
+comparison and measures no change in the trained policy by itself.
+
 ### Overlong Reward Shaping
 
 An example configuration:
