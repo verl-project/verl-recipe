@@ -75,6 +75,7 @@ The script requires only `bash`, `git`, `awk`, and `pip`/`pip3` on `PATH`. It do
 | flash_rl_ascend | [`recipe/flash_rl_ascend/REQUIRED_VERL.txt`](flash_rl_ascend/REQUIRED_VERL.txt) |
 | flowrl | [`recipe/flowrl/REQUIRED_VERL.txt`](flowrl/REQUIRED_VERL.txt) |
 | [fully_async_policy](fully_async_policy/README.md) | [`recipe/fully_async_policy/REQUIRED_VERL.txt`](fully_async_policy/REQUIRED_VERL.txt) |
+| [generate_cache](generate_cache/README.md) | [`recipe/generate_cache/REQUIRED_VERL.txt`](generate_cache/REQUIRED_VERL.txt) |
 | genrm_remote | [`recipe/genrm_remote/REQUIRED_VERL.txt`](genrm_remote/REQUIRED_VERL.txt) |
 | gkd/megatron | [`recipe/gkd/megatron/REQUIRED_VERL.txt`](gkd/megatron/REQUIRED_VERL.txt) |
 | gvpo | [`recipe/gvpo/REQUIRED_VERL.txt`](gvpo/REQUIRED_VERL.txt) |
@@ -110,6 +111,7 @@ The script requires only `bash`, `git`, `awk`, and `pip`/`pip3` on `PATH`. It do
 - [verl_tinker](./verl_tinker/): Tinker-compatible HTTP server backed by VeRL actors, with separate Tinker cookbook client examples.
 - [specRL/rl_spec](./specRL/rl_spec/): accelerating RL rollout with a co-adapted diffusion drafter ([DFlash](https://github.com/z-lab/dflash)), via Split-KV context parallelism for drafter training and entropy-boosted anchor sampling.
 - [tpr](./tpr/): pluggable Tree Prefix Reuse execution path for VERL Megatron Actor training; includes a Uni-Agent example.
+- [generate_cache](./generate_cache/): experimental cross-epoch response prefix reuse for single-turn GRPO rollouts with vLLM.
 - TBA...
 
 ## Contribution
