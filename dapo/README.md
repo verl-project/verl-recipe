@@ -163,7 +163,7 @@ For a single candidate batch followed by one trainer step, set `trainer.total_tr
 `algorithm.filter_groups.enable=False`. Select a small training subset and ensure the rollout
 backend's context limit can accommodate both its prompts and the target response budget.
 
-Replay the saved candidates on a CPU with the same local tokenizer and the recipe's verl version:
+Replay the saved candidates on a CPU with the capture's local tokenizer and verl revision:
 
 ```bash
 python dapo/rollout_preflight.py /path/to/new/preflight-dir/batch_*/1.jsonl \
@@ -174,7 +174,7 @@ Set `--rollouts-per-group` to the capture's `actor_rollout_ref.rollout.n`. The d
 4,096 and 8,192 response tokens. Both verifier options default to `math-dapo`. Use
 `--rescore-verifier math-dapo-strict-boxed` to apply the built-in strict boxed-answer verifier
 at both budgets. Set `--capture-verifier` to the verifier that produced the recorded `acc` so the
-probe can check full-response scoring. Use `--capture-verifier unknown` when its identity is unknown.
+probe can check full-response scoring. The check uses the verifier implementation in the running environment.
 Select a single step's exports to compare one training checkpoint.
 
 `groups.observed` and `correct_responses.observed` use the original `acc` over complete groups before
@@ -190,6 +190,44 @@ are reported separately. Ordinary post-filter text exports lack the fields requi
 The report measures the captured outputs. A configured response budget does not establish that
 every request reached it or explain why a request stopped. The result can guide a matched training
 comparison and measures no change in the trained policy by itself.
+
+#### Cross-revision verifier replay
+
+Record the verl commit and verifier options used to produce the exported `acc`. The same preset name
+can use a different scorer after a verl update. First verify the capture in its original environment.
+To replay with a different revision, keep the same JSONL, tokenizer, and group size. Use
+`--capture-verifier unknown` in the replay environment so the report preserves the observed labels and
+marks their capture consistency `unverified` for that run. It still counts full-response disagreements
+with the original `acc`. The example assumes a `math-dapo` capture.
+
+```bash
+/path/to/capture-env/bin/python dapo/rollout_preflight.py /path/to/pre-filter.jsonl \
+  --tokenizer /path/to/rollout-tokenizer --rollouts-per-group 4 \
+  --capture-verifier math-dapo
+
+/path/to/replay-env/bin/python dapo/rollout_preflight.py /path/to/pre-filter.jsonl \
+  --tokenizer /path/to/rollout-tokenizer --rollouts-per-group 4 \
+  --capture-verifier unknown --rescore-verifier math-dapo
+```
+
+For strict boxed replay, use `--rescore-verifier math-dapo-strict-boxed` in the second command.
+
+A CPU replay of 64 Qwen3-30B-A3B-Base responses to 16 DAPO-Math-17K prompts reproduced all 64
+historical labels with `bcb6386`. Every scorer used the saved token IDs and the tokenizer from
+[checkpoint `1b75feb`](https://huggingface.co/Qwen/Qwen3-30B-A3B-Base/tree/1b75feb79f60b8dc6c5bc769a898c206a1c6a4f9).
+All 64 decoded responses matched the export.
+
+| Replay scorer | Correct at 4K | Correct at 8K | Mixed groups at 4K / 8K | Net newly solved at 8K |
+| --- | ---: | ---: | ---: | ---: |
+| Default [`bcb6386`](https://github.com/verl-project/verl/blob/bcb638649a50e58494a8ddd92085ad1174f674b8/verl/utils/reward_score/math_dapo.py) | 0/64 | 0/64 | 0/16 / 0/16 | 0 |
+| Default [`8f8b122`](https://github.com/verl-project/verl/blob/8f8b122195ecf43475679fb6ee0204ee33f387c5/verl/utils/reward_score/math_dapo.py) | 4/64 | 4/64 | 3/16 / 3/16 | 0 |
+| Strict boxed (both revisions agree) | 5/64 | 5/64 | 3/16 / 3/16 | 0 |
+
+The newer default tries the boxed answer when `Answer:` extraction is invalid. It still uses an
+extracted `Answer:` when one is available. Four responses became correct in three groups at both
+budgets. Strict boxed scored one additional response correct in an already mixed group.
+All three settings had zero newly solved questions when extending the cutoff from 4K to 8K. Only one
+response crossed 4K, so this sample gives limited evidence about longer generation budgets.
 
 ### Overlong Reward Shaping
 
