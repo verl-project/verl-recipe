@@ -276,9 +276,9 @@ The 35B rollout defaults use FP8 fused-MoE-decode vLLM 0.34 with 4 x TP=2/EP=2 e
 | Component | Rollout requirement |
 |---|---|
 | `vLLM` / `vllm-torchtpu` | vLLM `0.34.0` + `vllm-torchtpu` (`08cbd646`, `>= #3735` / `90fbb22b`, which fixes the `0.33.0` async-scheduling `all_token_ids` `KeyError` natively) + merged `vllm-project/vllm-torchtpu#3648` (fused MoE decode above-cap parity fix). |
-| `verl-hardware-plugin` | Includes merged `#181`, `#199`, and `#201`. On vLLM `0.33.0` + `vllm-torchtpu >= #3631`, also include merged `verl-project/verl-hardware-plugin#223` for the async-scheduling guard. |
+| `verl-hardware-plugin` | Includes merged `#181`, `#199`, `#201`, and `#222` (structured TPU kernel kwargs). On vLLM `0.33.0` + `vllm-torchtpu >= #3631`, also include merged `verl-project/verl-hardware-plugin#223` for the async-scheduling guard. |
 
-End-to-end validation was run with `verl@4525109047`, pre-`#210` `verl-hardware-plugin`, and `uni-agent`; trainer-side pins remain owned by [`REQUIRED_VERL.txt`](./REQUIRED_VERL.txt).
+End-to-end validation was run with `verl@0865faeccb` (`verl#8978+`), `verl-hardware-plugin@5597e79f` (post-`#222` / `#246`), post-`torchtitan#273/#283`, and `uni-agent`; pinned commits are tracked in [`REQUIRED_VERL.txt`](./REQUIRED_VERL.txt).
 
 Optional rollout knobs:
 - `ROLLOUT_ATTENTION_BACKEND=CUSTOM` (default) selects `PallasBatchedRPAAttentionBackend`; set empty (`ROLLOUT_ATTENTION_BACKEND=`) to use vLLM's default attention backend. Set `ROLLOUT_KV_CACHE_DTYPE=fp8` to opt into FP8 KV cache (unset by default).
