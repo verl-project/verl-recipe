@@ -22,13 +22,19 @@ from verl.utils.reward_score.math_dapo import compute_score
 FILL = 0
 RIGHT = 1
 WRONG = 2
-BOXED_RIGHT = 3
+CONFLICTING_ANSWER = 3
 SHORT = 4096
 LONG = 8192
 
 
 def decode(tokens):
-    pieces = {FILL: "x", RIGHT: "\nAnswer: 7\n", WRONG: "\nAnswer: 8\n", BOXED_RIGHT: r"\boxed{7}"}
+    pieces = {
+        FILL: "x",
+        RIGHT: "\nAnswer: 7\n",
+        WRONG: "\nAnswer: 8\n",
+        # The default verifier uses the explicit answer. The strict verifier uses the box.
+        CONFLICTING_ANSWER: "\nAnswer: 8\n" + r"\boxed{7}",
+    }
     return "".join(pieces[token] for token in tokens)
 
 
@@ -100,7 +106,7 @@ def test_alternative_replay_preserves_capture_acc(tmp_path):
     export = write_export(
         tmp_path / "record.jsonl",
         [
-            row("boxed", [FILL] * SHORT + [BOXED_RIGHT], 0),
+            row("boxed", [FILL] * SHORT + [CONFLICTING_ANSWER], 0),
             row("boxed", [WRONG], 0),
             row("answer", [RIGHT], 1),
             row("answer", [WRONG], 0),
@@ -126,7 +132,7 @@ def test_alternative_replay_preserves_capture_acc(tmp_path):
     [("math-dapo-strict-boxed", "verified", 2), ("unknown", "unverified", 0)],
 )
 def test_capture_verifier_selection(tmp_path, capture_verifier, status, checked):
-    export = write_export(tmp_path / "record.jsonl", [row("a", [BOXED_RIGHT], 1), row("a", [WRONG], 0)])
+    export = write_export(tmp_path / "record.jsonl", [row("a", [CONFLICTING_ANSWER], 1), row("a", [WRONG], 0)])
     report = summarize([export], 2, SHORT, LONG, decode, compute_score, capture_verifier=capture_verifier)
 
     assert report["verifiers"]["capture"]["preset"] == capture_verifier
@@ -137,7 +143,7 @@ def test_capture_verifier_selection(tmp_path, capture_verifier, status, checked)
 
 
 def test_matching_alternative_replay_does_not_hide_capture_mismatch(tmp_path):
-    export = write_export(tmp_path / "record.jsonl", [row("a", [BOXED_RIGHT], 1), row("a", [WRONG], 0)])
+    export = write_export(tmp_path / "record.jsonl", [row("a", [CONFLICTING_ANSWER], 1), row("a", [WRONG], 0)])
     with pytest.raises(ValueError, match="disagrees with logged acc for the capture verifier"):
         summarize([export], 2, SHORT, LONG, decode, compute_score, rescore_verifier="math-dapo-strict-boxed")
 

@@ -5,9 +5,10 @@ REPRODUCTION_COMMIT=4f80e465c2ec79ab9c3c30ec74b9745de61d0490
 PIP_INSTALL=pip install verl@git+https://github.com/verl-project/verl.git@4f80e465c2ec79ab9c3c30ec74b9745de61d0490
 NOTES=For paper reproduction use REPRODUCTION_COMMIT. For the current mainline recipe in this workspace, use the rolling pins below.
 ROLLING_VERL_COMMIT=8f8b122195ecf43475679fb6ee0204ee33f387c5
-ROLLING_PIP_INSTALL=pip install verl@git+https://github.com/verl-project/verl.git@8f8b122195ecf43475679fb6ee0204ee33f387c5
-RECIPE_SUBMODULE_COMMIT=ba246418f4de12b845a09bba975f1a5242adc898
+# These server dependencies are imported during DAPO startup but are not in verl's base install.
+ROLLING_PIP_INSTALL=pip install verl@git+https://github.com/verl-project/verl.git@8f8b122195ecf43475679fb6ee0204ee33f387c5 cachetools fastapi uvicorn
+RECIPE_SUBMODULE_COMMIT=e7f889574b8301cc0f0fc1d57c6d67f31ffeb689
 RECIPE_FOLDER=dapo
-RECIPE_FOLDER_LAST_COMMIT=8f9e7ac93acac57f6ef7e8dffa3de788d148a09a
+RECIPE_FOLDER_LAST_COMMIT=e7f889574b8301cc0f0fc1d57c6d67f31ffeb689
 REFRESH=Recompute rolling pins from your verl clone; reproduction SHA is fixed by the DAPO paper run table.
 
