@@ -76,7 +76,6 @@ HYDRA_FULL_ERROR=1 python -m recipe.entropy.main_entropy \
     actor_rollout_ref.actor.clip_ratio_low=${clip_ratio_low} \
     actor_rollout_ref.actor.clip_ratio_high=${clip_ratio_high} \
     actor_rollout_ref.actor.clip_ratio_c=10.0 \
-    actor_rollout_ref.actor.loss_mode=${loss_mode} \
     actor_rollout_ref.actor.policy_loss.loss_mode=${loss_mode} \
     actor_rollout_ref.actor.policy_loss.kl_cov_ratio=${kl_cov_ratio} \
     actor_rollout_ref.actor.policy_loss.ppo_kl_coef=${ppo_kl_coef} \
