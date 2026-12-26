@@ -10,7 +10,7 @@ train_path=$HOME/data/${TASK}/train.parquet
 train_files="['$train_path']"
 CHECKPOINT_SAVE_CONTENTS='["model"]'
 
-if [ ${TASK} == "dapo-with-aime24" ]; then
+if [ "${TASK}" = "dapo-with-aime24" ]; then
     MAX_PROMPT_LENGTH=$((1024 * 2))
     MAX_RESPONSE_LENGTH=$((1024 * 8))
     MAX_NUM_BATCHED_TOKENS=$((MAX_PROMPT_LENGTH + MAX_RESPONSE_LENGTH))
