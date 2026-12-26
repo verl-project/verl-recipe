@@ -22,6 +22,16 @@ The only other package to install is scikit-learn, which we'll use for applying 
 pip install scikit-learn
 ```
 
+## Preparing the Data 📦
+
+Each script writes its dataset to `~/data/$TASK`, where the training and evaluation scripts look for it:
+
+```bash
+python3 rep_exp/data_preprocess/math_dataset.py    # math
+python3 rep_exp/data_preprocess/gsm8k.py           # gsm8k
+python3 rep_exp/data_preprocess/dapo_with_aime.py  # dapo-with-aime24
+```
+
 ## Running the Experiments 🚀
 
 You can reproduce or extend our experiments by running the following commands:
