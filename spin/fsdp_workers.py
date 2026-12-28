@@ -147,12 +147,11 @@ class SPINRolloutRefWorker(ActorRolloutRefWorker):
                 self.config.ref.use_remove_padding = use_remove_padding
                 self.config.ref.use_fused_kernels = use_fused_kernels
             self.ref_policy = DataParallelPPOActor(config=self.config.ref, actor_module=self.ref_module_fsdp)
-            self.checkpoint_manager = FSDPCheckpointManager(
-                model=self.actor_module_fsdp,
-                optimizer=self.actor.actor_optimizer,
-                lr_scheduler=self.actor_lr_scheduler,
+            # The reference only ever loads policy weights, so it needs no optimizer or scheduler state.
+            self.ref_checkpoint_manager = FSDPCheckpointManager(
+                model=self.ref_module_fsdp,
                 processing_class=self.processor if self.processor is not None else self.tokenizer,
-                checkpoint_config=self.config.actor.checkpoint,
+                checkpoint_config=OmegaConf.create({"load_contents": ["model"], "save_contents": ["model"]}),
             )
 
         if self._is_actor:
@@ -164,6 +163,12 @@ class SPINRolloutRefWorker(ActorRolloutRefWorker):
                 processing_class=self.processor if self.processor is not None else self.tokenizer,
                 checkpoint_config=self.config.actor.checkpoint,
             )
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def load_ref_checkpoint(self, local_path):
+        """Load policy weights saved by the actor's ``save_checkpoint`` into the reference model."""
+        assert self._is_ref
+        self.ref_checkpoint_manager.load_checkpoint(local_path=local_path)
 
     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="actor"))
     def compute_ref_log_prob(self, data: DataProto):
@@ -263,7 +268,7 @@ class SPINRolloutRefWorker(ActorRolloutRefWorker):
             metrics["perf/cpu_memory_used_gb"] = psutil.virtual_memory().used / (1024**3)
             global_num_tokens = data.meta_info["global_token_num"]
             estimated_flops, promised_flops = self.flops_counter.estimate_flops(global_num_tokens, delta_time)
-            metrics["perf/mfu/actor"] = estimated_flops * self.config.ppo_epochs / promised_flops / self.world_size
+            metrics["perf/mfu/actor"] = estimated_flops / promised_flops / self.world_size
 
             # --- LR Scheduler Step ---
             lr = self.actor_lr_scheduler.get_last_lr()[0]

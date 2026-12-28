@@ -927,26 +927,11 @@ class RaySPINTrainer:
                             and self.global_steps % ref_update_freq == 0
                         ):
                             print(f"\n[Step {self.global_steps}] Updating Reference Model Weights from Actor...")
-                            try:
-                                # --- This requires careful implementation with FSDP ---
-                                # 1. Save actor state dict (potentially to CPU memory or disk)
-                                #    This needs to be done collectively across actor worker ranks.
-                                #    The checkpoint_manager might be adaptable, or use FSDP APIs directly.
-                                #    Example placeholder using a conceptual save/load mechanism:
-                                actor_state_path = "/tmp/actor_state_mid"  # Temporary path
-                                self.actor_rollout_wg.save_checkpoint(actor_state_path)  # Adapt save logic
-
-                                # 2. Load the state dict onto the reference model worker group
-                                #    This also needs collective loading on the ref worker ranks.
-                                self.ref_policy_wg.load_checkpoint(actor_state_path, None, True)  # Adapt load logic
-
-                                print(f"[Step {self.global_steps}] Reference Model Weights Updated.")
-                                # Optionally remove the temporary state file
-                                # os.remove(actor_state_path) # Needs rank-aware removal or shared storage
-
-                            except Exception as sync_e:
-                                print(f"ERROR during reference model sync at step {self.global_steps}: {sync_e}")
-                                traceback.print_exc()
+                            # Actor and reference run on the same ranks, so each rank reads back its own shard.
+                            actor_state_path = "/tmp/actor_state_mid"
+                            self.actor_rollout_wg.save_checkpoint(actor_state_path)
+                            self.ref_policy_wg.load_ref_checkpoint(actor_state_path)
+                            print(f"[Step {self.global_steps}] Reference Model Weights Updated.")
 
                         # Pop keys for generation
                         pop_batch_keys = ["input_ids", "attention_mask"]
@@ -1112,8 +1097,10 @@ class RaySPINTrainer:
                                 prompt_len = self.config.data.max_prompt_length
                                 chosen_labels = chosen_input_ids.clone()
                                 chosen_labels[:, :prompt_len] = -100
+                                chosen_labels[chosen_attention_mask == 0] = -100
                                 rejected_labels = rejected_input_ids.clone()
                                 rejected_labels[:, :prompt_len] = -100
+                                rejected_labels[rejected_attention_mask == 0] = -100
 
                                 # Calculate and Gather Reference Log Probs (Sequence Level)
                                 if self.use_reference_policy:
@@ -1168,6 +1155,7 @@ class RaySPINTrainer:
                                     "use_reference_policy": self.use_reference_policy,
                                     "reference_free": not self.use_reference_policy,  # False if using external ref
                                     "global_step": self.global_steps,
+                                    "global_token_num": batch.meta_info["global_token_num"],
                                 }
 
                                 dpo_update_batch_proto = DataProto.from_dict(tensors=dpo_tensors, meta_info=dpo_meta)
