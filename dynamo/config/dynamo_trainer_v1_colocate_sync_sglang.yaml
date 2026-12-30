@@ -1,0 +1,32 @@
+# V1 sync (colocate_sync) entry config for the dynamo rollout backend, sglang engine.
+
+hydra:
+  searchpath:
+    - pkg://verl/trainer/config
+
+defaults:
+  - ppo_trainer
+  - dynamo_base
+  - _self_
+
+trainer:
+  use_v1: true
+  v1:
+    trainer_mode: sync
+
+transfer_queue:
+  enable: true
+
+actor_rollout_ref:
+  rollout:
+    free_cache_engine: true
+    enable_sleep_mode: true
+    agent:
+      agent_loop_manager_class: null
+    engine_kwargs:
+      dynamo:
+        engine: sglang
+        request_completion_token_ids: true
+        enable_worker_system_metrics: true
+        thunderagent:
+          enabled: false

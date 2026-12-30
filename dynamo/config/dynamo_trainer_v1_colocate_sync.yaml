@@ -1,0 +1,36 @@
+# V1 sync (colocate_sync) entry config for the dynamo rollout backend.
+#
+# Inherits ppo_trainer + dynamo_base and runs verl's V1 unified trainer in
+# trainer_mode=sync: actor and rollout share GPUs without partial rollout,
+# rollout replicas sleep during training, and weights transfer node-local via
+# vLLM 0.34.0's native 1-hop CUDA-IPC WeightTransferEngine (vllm_ipc).
+
+hydra:
+  searchpath:
+    - pkg://verl/trainer/config
+
+defaults:
+  - ppo_trainer
+  - dynamo_base
+  - _self_
+
+trainer:
+  use_v1: true
+  v1:
+    trainer_mode: sync
+
+transfer_queue:
+  enable: true
+
+actor_rollout_ref:
+  rollout:
+    free_cache_engine: true
+    enable_sleep_mode: true
+    checkpoint_engine:
+      backend: vllm_ipc
+    agent:
+      agent_loop_manager_class: null
+    engine_kwargs:
+      dynamo:
+        thunderagent:
+          enabled: false

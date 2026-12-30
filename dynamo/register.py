@@ -1,65 +1,74 @@
-"""Recipe-side Dynamo rollout registration for VERL_USE_EXTERNAL_MODULES."""
+# Copyright 2026 Bytedance Ltd. and/or its affiliates
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Minimal zero-monkeypatch Dynamo rollout plugin registration."""
 
 from __future__ import annotations
 
-import sys
+from typing import Any, Generator
 
-from verl.workers.rollout.base import _ROLLOUT_REGISTRY
+from verl.workers.rollout.base import _ROLLOUT_REGISTRY, BaseRollout
 from verl.workers.rollout.replica import RolloutReplicaRegistry
 
 
-def _load_dynamo():
-    from recipe.dynamo.dynamo_thunderagent import DynamoThunderAgentReplica
+class _NoopVllmRolloutAdapter(BaseRollout):
+    """No-op BaseRollout for vLLM 0.34+ 1-hop WeightTransferEngine (driven via DynamoShardActor)."""
 
-    return DynamoThunderAgentReplica
+    async def resume(self, tags: list[str]) -> None:
+        return None
 
+    async def release(self) -> None:
+        return None
 
-RolloutReplicaRegistry.register("dynamo", _load_dynamo)
-_ROLLOUT_REGISTRY[("dynamo", "async")] = "recipe.dynamo.dynamo_rollout.ServerAdapter"
+    async def update_weights(self, weights: Generator[tuple[str, Any], None, None], **kwargs: Any) -> None:
+        for _ in weights:
+            pass
 
-# One rollout name for both engines. recipe.dynamo.dynamo_rollout.ServerAdapter
-# dispatches on engine_kwargs.dynamo.engine, so selecting SGLang is
-#   actor_rollout_ref.rollout.name=dynamo
-#   ++actor_rollout_ref.rollout.engine_kwargs.dynamo.engine=sglang
-# and nothing else moves. (An earlier revision registered a separate
-# "dynamo_sglang" name with its own trainer yaml and entry point; that spread the
-# engine choice across three files that all had to agree.)
-
-
-def _patch_dynamo_llm_server_manager():
-    partial = sys.modules.get("recipe.dynamo.dynamo_agent_loop")
-    if partial is not None and not hasattr(partial, "DynamoLLMServerManager"):
-        # dynamo_agent_loop is mid-import: this is the NORMAL path inside Ray
-        # worker processes — ray.remote(DynamoAgentLoopWorker) deserialization
-        # imports dynamo_agent_loop, whose own `import verl` triggers this
-        # register module re-entrantly (VERL_USE_EXTERNAL_MODULES). Worker
-        # processes never instantiate LLMServerManager, so skipping the patch
-        # here is harmless; raising would kill every AgentLoopWorker actor.
-        # The driver imports verl first via main_ppo, where the patch applies
-        # cleanly.
-        return
-
-    from recipe.dynamo.dynamo_agent_loop import DynamoLLMServerManager
-
-    from verl.workers.rollout import llm_server
-
-    llm_server.LLMServerManager = DynamoLLMServerManager
-    try:
-        from verl.trainer.ppo import ray_trainer
-
-        ray_trainer.LLMServerManager = DynamoLLMServerManager
-    except Exception:
-        pass
-    # The V1 trainer binds LLMServerManager by name at import time. Under
-    # VERL_USE_EXTERNAL_MODULES this module runs during `import verl`, i.e.
-    # before verl.trainer.ppo.v1.trainer_base is imported, so the by-name
-    # import picks up the patched class. If some other path imported the V1
-    # trainer first, rebind it explicitly instead of leaving a stale class.
-    # (Do NOT import trainer_base eagerly here: its import chain requires the
-    # transfer_queue package, which pure-V0 environments may not have.)
-    v1_trainer_base = sys.modules.get("verl.trainer.ppo.v1.trainer_base")
-    if v1_trainer_base is not None:
-        v1_trainer_base.LLMServerManager = DynamoLLMServerManager
+    def generate_sequences(self, prompts: Any) -> Any:
+        raise NotImplementedError("Use DynamoFrontendServer HTTP generation")
 
 
-_patch_dynamo_llm_server_manager()
+class DynamoServerAdapter(BaseRollout):
+    """Lazy adapter dispatcher so vLLM containers never import sglang and vice versa."""
+
+    def __new__(cls, config: Any, model_config: Any, device_mesh: Any, *args: Any, **kwargs: Any):
+        dyn_cfg = (getattr(config, "engine_kwargs", None) or {}).get("dynamo") or {}
+        engine = str(dyn_cfg.get("engine", "vllm")).strip().lower()
+        if engine == "sglang":
+            from recipe.dynamo.sglang_engine import DynamoSGLangServerAdapter
+
+            return DynamoSGLangServerAdapter(config, model_config, device_mesh, *args, **kwargs)
+        return _NoopVllmRolloutAdapter(config, model_config, device_mesh)
+
+
+class DynamoReplicaFactory:
+    """Dispatch ``rollout.name=dynamo`` to ``DynamoVLLMReplica`` or ``DynamoSGLangReplica``."""
+
+    def __new__(cls, replica_rank: int, config: Any, model_config: Any, *args: Any, **kwargs: Any):
+        dyn_cfg = (getattr(config, "engine_kwargs", None) or {}).get("dynamo") or {}
+        engine = str(dyn_cfg.get("engine", "vllm")).strip().lower()
+        if engine == "sglang":
+            from recipe.dynamo.sglang_engine import DynamoSGLangReplica
+
+            return DynamoSGLangReplica(replica_rank, config, model_config, *args, **kwargs)
+        if engine == "vllm":
+            from recipe.dynamo.vllm_engine import DynamoVLLMReplica
+
+            return DynamoVLLMReplica(replica_rank, config, model_config, *args, **kwargs)
+        raise ValueError(f"Unsupported engine_kwargs.dynamo.engine={engine!r}; expected 'vllm' or 'sglang'.")
+
+
+RolloutReplicaRegistry.register("dynamo", lambda: DynamoReplicaFactory)
+_ROLLOUT_REGISTRY[("dynamo", "async")] = "recipe.dynamo.register.DynamoServerAdapter"

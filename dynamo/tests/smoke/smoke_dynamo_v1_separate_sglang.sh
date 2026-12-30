@@ -2,16 +2,13 @@
 set -xeuo pipefail
 
 # V1 separate_async smoke on the SGLANG engine: standalone rollout pool
-# receives weights over the nccl checkpoint engine; CE workers reach the
-# engine through the sglang adapter's HTTP control route (no ZMQ hop).
-#
-# First GPU validation target for the CE-worker rank/TP-group contract
-# (see the experiment log) — run AFTER the colocate smoke is green.
-python3 -c "import dynamo.sglang" || {
-  echo "dynamo.sglang not importable — install ai-dynamo[sglang] first" >&2
+# receives weights over verl's native nccl checkpoint engine while generation
+# routes through dynamo.frontend -> dynamo.sglang.sidecar.
+python3 -c "import dynamo.sglang.sidecar, sglang" || {
+  echo "dynamo.sglang.sidecar / sglang not importable — see INSTALL.md" >&2
   exit 2
 }
-unset PYTORCH_CUDA_ALLOC_CONF || true
+unset PYTORCH_CUDA_ALLOC_CONF PYTORCH_ALLOC_CONF || true
 
 project_name=${PROJECT_NAME:-verl-dynamo}
 exp_name=${EXP_NAME:-dynamo-v1-separate-sglang-smoke}
@@ -41,8 +38,7 @@ python3 -m verl.trainer.main_ppo \
     --config-name=dynamo_trainer_v1_separate \
     "ray_kwargs.ray_init.runtime_env.env_vars.VERL_USE_EXTERNAL_MODULES='${VERL_USE_EXTERNAL_MODULES}'" \
     ++actor_rollout_ref.rollout.engine_kwargs.dynamo.engine=sglang \
-    ++actor_rollout_ref.rollout.engine_kwargs.dynamo.request_completion_token_ids=true \
-    ++actor_rollout_ref.rollout.engine_kwargs.dynamo.enable_worker_system_metrics=true \
+    actor_rollout_ref.rollout.checkpoint_engine.backend=nccl \
     "+actor_rollout_ref.rollout.enable_sleep_mode=true" \
     algorithm.adv_estimator=grpo \
     algorithm.rollout_correction.bypass_mode=true \

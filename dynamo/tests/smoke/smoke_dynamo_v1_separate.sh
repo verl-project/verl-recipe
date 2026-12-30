@@ -4,12 +4,13 @@ set -xeuo pipefail
 # Two-GPU V1 separate_async smoke for the Dynamo rollout path.
 #
 # Split placement on one node: trainer = 1 GPU (hybrid dynamo pool, slept
-# outside validation), standalone rollout = 1 GPU (CheckpointEngineWorker +
-# dynamo stack). Exercises per step:
+# outside validation), standalone rollout = 1 GPU (1-hop vllm_nccl into
+# dynamo.vllm directly, or CheckpointEngineWorker + NCCL/IPC for SGLang).
+# Exercises per step:
 #   on_sample_end: switch_to_trainer (hybrid abort + sleep)
 #   train step (Decoupled PPO across parameter_sync_step mini steps)
-#   on_step_end:   standalone update_weights — abort -> release_kv ->
-#                  nccl first hop -> CUDA-IPC second hop -> resume_kv -> resume
+#   on_step_end:   standalone update_weights — abort ->
+#                  1-hop vllm_nccl weight transfer -> clear_kv_cache -> resume
 #
 # Requires: verl >= REQUIRED_VERL.txt pin, TransferQueue, cupy-cuda12x (the
 # nccl checkpoint-engine backend registers only when cupy imports), recipe
@@ -37,10 +38,9 @@ TEST_FILE=${TEST_FILE:-"${RAY_DATA_HOME}/data/aime-2024.parquet"}
 export VERL_USE_EXTERNAL_MODULES="${VERL_USE_EXTERNAL_MODULES:-recipe.dynamo.register}"
 DYNAMO_CONFIG_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../config" && pwd)
 
-# bypass_mode: use rollout logprobs as old_log_probs directly (matches the
-# uni-agent claude_code recipe). The Decoupled save/restore alternative is
-# DTensor-based and a 1-GPU trainer's FSDP2 wrap yields no DTensor params —
-# multi-GPU runs may drop this and exercise Decoupled PPO instead.
+# bypass_mode: use rollout logprobs as old_log_probs directly. The Decoupled
+# save/restore alternative is DTensor-based and a 1-GPU trainer's FSDP2 wrap
+# yields no DTensor params — multi-GPU runs may drop this and exercise Decoupled PPO instead.
 python3 -m verl.trainer.main_ppo \
     --config-path "${DYNAMO_CONFIG_DIR}" \
     --config-name=dynamo_trainer_v1_separate \

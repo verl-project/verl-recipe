@@ -6,7 +6,7 @@
 # engine shards (CUDA-IPC for vLLM; the sglang twin is
 # dynamo_trainer_v1_colocate_sglang.yaml).
 #
-# NOTE: requires the verl pin from REQUIRED_VERL.txt (6cbca9ce). Older
+# NOTE: requires the verl pin from REQUIRED_VERL.txt (a36088ec; vLLM 0.34.0+). Older
 # verl has no trainer.v1 schema and hydra will reject these keys.
 
 hydra:
@@ -35,6 +35,9 @@ actor_rollout_ref:
     # (engine_kwargs.dynamo.free_engine_on_train) follows this key and
     # fails fast when explicitly contradicting it.
     free_cache_engine: true
+    checkpoint_engine:
+      # vLLM 0.34.0 native 1-hop CUDA-IPC weight transfer directly into dynamo.vllm.
+      backend: vllm_ipc
     agent:
       # null -> V1 default AgentLoopManagerTQ (writes TransferQueue). The
       # legacy DynamoAgentLoopManager predates V1 and violates that contract.

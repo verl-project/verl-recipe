@@ -1,17 +1,16 @@
 #!/usr/bin/env bash
 set -xeuo pipefail
 
-# V1 colocate_async smoke on the SGLANG engine: gate/abort/sleep-wake/weight
-# injection + real training steps on a tiny model.
+# V1 colocate_async smoke on the SGLANG engine (stock verl SGLangReplica + dynamo.sglang.sidecar).
 #
-# Environment prerequisites (see README "Required versions"):
-#   pip install "ai-dynamo[sglang]"  + the #11640 incremental-logprobs backport
-#   PYTORCH_CUDA_ALLOC_CONF must be unset (torch_memory_saver).
-python3 -c "import dynamo.sglang" || {
-  echo "dynamo.sglang not importable — install ai-dynamo[sglang] first" >&2
+# Environment prerequisites (see INSTALL.md):
+#   ai-dynamo + ai-dynamo-runtime installed without [sglang] extra;
+#   PYTORCH_CUDA_ALLOC_CONF / PYTORCH_ALLOC_CONF must be unset (torch_memory_saver).
+python3 -c "import dynamo.sglang.sidecar, sglang" || {
+  echo "dynamo.sglang.sidecar / sglang not importable — see INSTALL.md" >&2
   exit 2
 }
-unset PYTORCH_CUDA_ALLOC_CONF || true
+unset PYTORCH_CUDA_ALLOC_CONF PYTORCH_ALLOC_CONF || true
 
 project_name=${PROJECT_NAME:-verl-dynamo}
 exp_name=${EXP_NAME:-dynamo-v1-sglang-smoke}

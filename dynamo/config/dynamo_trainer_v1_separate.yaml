@@ -11,7 +11,7 @@
 #   data.train_batch_size == trainer.v1.separate_async.parameter_sync_step
 #                            * actor_rollout_ref.actor.ppo_mini_batch_size
 #
-# NOTE: requires the verl pin from REQUIRED_VERL.txt (6cbca9ce).
+# NOTE: requires the verl pin from REQUIRED_VERL.txt (a36088ec; vLLM 0.34.0+).
 
 hydra:
   searchpath:
@@ -49,9 +49,10 @@ actor_rollout_ref:
     # The hybrid pool on trainer GPUs sleeps at every switch_to_trainer.
     free_cache_engine: true
     checkpoint_engine:
-      # separate_async requires a non-naive backend for the cross-pool first
-      # hop; nccl matches the uni-agent recipes.
-      backend: nccl
+      # separate_async vLLM 0.34.0 native 1-hop NCCL directly from trainer to
+      # dynamo.vllm shards (no CheckpointEngineWorker bounce actors). For SGLang,
+      # override checkpoint_engine.backend=nccl.
+      backend: vllm_nccl
     agent:
       agent_loop_manager_class: null
     engine_kwargs:
