@@ -35,10 +35,10 @@ See [`REQUIRED_VERL.txt`](REQUIRED_VERL.txt) for the upstream repository, instal
     - [Step 2: Data Preparation](#step-2-data-preparation)
     - [Step 3: Model Preparation](#step-3-model-preparation)
     - [Step 4: Training Scripts](#step-4-training-scripts)
-  - [Option 2: Latest verl Recipe FlowRL](#option-3-latest-verl-recipe-flowrl)
+  - [Option 2: verl Recipe FlowRL (verl 0.6.1)](#option-2-verl-recipe-flowrl-verl-061)
     - [Step 1: Prepare Data and Model](#step-1-prepare-data-and-model)
     - [Step 2: Run Training](#step-2-run-training)
-  - [Option 3: Implement FlowRL Yourself](#option-4-implement-flowrl-yourself)
+  - [Option 3: Implement FlowRL Yourself](#option-3-implement-flowrl-yourself)
 - [Testing](#testing)
 - [Citation](#citation)
 
@@ -121,13 +121,13 @@ bash command/training/math/flowrl_32B_math.sh
 bash command/training/code/flowrl_7B_code.sh
 ```
 ----
-### Option 2: Latest verl Recipe FlowRL
+### Option 2: verl Recipe FlowRL (verl 0.6.1)
 
-For running FlowRL using the latest verl framework:
+The recipe in this folder needs verl 0.6.1; nearby releases (0.6.0, 0.7.x) have incompatible worker APIs. From the root of this repository, install it with:
 
-**Latest verl:**
-
-- verl recipe: [https://github.com/volcengine/verl/tree/main/recipe/flowrl](https://github.com/volcengine/verl/tree/main/recipe/flowrl)
+```bash
+./install_verl.sh --recipe flowrl
+```
 
 #### Step 1: Prepare Data and Model
 
