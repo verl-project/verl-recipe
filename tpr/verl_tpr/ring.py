@@ -163,7 +163,7 @@ def _prefix_blocks_by_layer(
 ) -> dict[int, tuple[RingLocalKVBlock, ...]]:
     """Select one ordered ancestor path; preserve original or anchored KV leaves."""
     sources = (
-        tuple((segment_id, kv_stack.get(segment_id).kv) for segment_id in kv_stack.segment_ids)
+        tuple((segment_id, kv_stack.get(segment_id).state("kv")) for segment_id in kv_stack.segment_ids)
         if anchors is None
         else tuple((entry.segment_id, entry) for entry in anchors.entries)
     )
@@ -295,13 +295,16 @@ def aggregate_cp_loss(
     runtime: TPREngineCPRuntime,
 ) -> tuple[Tensor, Tensor]:
     """Aggregate CP losses, sharing the collective when both inputs are identical."""
-    global_loss_sum = loss_sum.detach().clone()
+    # Ranks with no supervised tokens can carry a low-precision connected zero,
+    # while ranks with PPO refs return an FP32 objective. All CP ranks must use
+    # the same datatype for these scalar collectives.
+    global_loss_sum = loss_sum.detach().float().clone()
     if runtime.enabled:
         dist.all_reduce(global_loss_sum, op=dist.ReduceOp.SUM, group=runtime.group)
     if loss_sum is normalized_loss:
         return global_loss_sum, global_loss_sum.clone()
 
-    global_normalized_loss = normalized_loss.detach().clone()
+    global_normalized_loss = normalized_loss.detach().float().clone()
     if runtime.enabled:
         dist.all_reduce(global_normalized_loss, op=dist.ReduceOp.SUM, group=runtime.group)
     return global_loss_sum, global_normalized_loss
