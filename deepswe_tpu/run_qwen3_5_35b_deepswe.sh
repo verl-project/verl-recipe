@@ -259,9 +259,14 @@ for _opt_var in \
     AGENT_OVERRIDES+=("++ray_kwargs.ray_init.runtime_env.env_vars.${_opt_var}='${!_opt_var}'")
   fi
 done
-# Opt-in dataloader-side sandbox lookahead for verl#8978+ StreamingDataloader (set =1 to enable).
-# On verl#8978+, trainer-side lookahead is disabled unless VERL_SANDBOX_LOOKAHEAD_CUSTOM_SAMPLER=1 is set.
-_custom_sampler="${VERL_SANDBOX_LOOKAHEAD_CUSTOM_SAMPLER:-}"
+# Dataloader-side sandbox lookahead for verl#8978+ StreamingDataloader.
+# deepswe.py targets verl#8978+, where trainer-side lookahead is inactive; default on when lookahead is enabled
+# (set VERL_SANDBOX_LOOKAHEAD_CUSTOM_SAMPLER=0 to disable).
+if [[ ! "${VERL_SANDBOX_LOOKAHEAD,,}" =~ ^(0|false|no)$ ]]; then
+  _custom_sampler="${VERL_SANDBOX_LOOKAHEAD_CUSTOM_SAMPLER:-1}"
+else
+  _custom_sampler="${VERL_SANDBOX_LOOKAHEAD_CUSTOM_SAMPLER:-0}"
+fi
 if [[ "${_custom_sampler,,}" =~ ^(1|true|yes)$ ]]; then
   AGENT_OVERRIDES+=(
     "++trainer.v1.sampler.custom_sampler.path=pkg://${DEEPSWE_MODULE}"
@@ -345,11 +350,24 @@ fi
 if [[ -n "${GDN_ROW_SLOT_LEN}" ]]; then
   OPTIMIZATION_OVERRIDES+=("++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.gdn_row_slot_len=${GDN_ROW_SLOT_LEN}")
 fi
+_to_hydra_bool() {
+  case "${1,,}" in
+    0|false|no|"") echo "False" ;;
+    *) echo "True" ;;
+  esac
+}
+
 if [[ "${USE_GRAPH_TRAINER_OPT,,}" == "true" ]]; then
   export MIXED_PRECISION_REDUCE="${MIXED_PRECISION_REDUCE:-bfloat16}"
   export CP_GDN_REDUCE_DTYPE="${CP_GDN_REDUCE_DTYPE:-bfloat16}"
   export OPTIMIZER_COMPILE="${OPTIMIZER_COMPILE:-separate_graph}"
-  export SAVE_LAST_N_GDN="${SAVE_LAST_N_GDN:-3}"
+  # Post-torchtitan#273/#283 OOMs on Step 1 at SAVE_LAST_N_GDN=3; 1 keeps GDN remat within HBM budget.
+  export SAVE_LAST_N_GDN="${SAVE_LAST_N_GDN:-1}"
+  # Structured engine_kwargs.tpu.* overrides for post-torchtitan#273/#283 + verl-hardware-plugin@main.
+  # Legacy TT_* env vars remain exported below for pre-#273 TorchTitan images; set USE_STRUCTURED_TPU_KWARGS=False
+  # if running against an older verl-hardware-plugin that does not recognize these structured keys.
+  USE_STRUCTURED_TPU_KWARGS="${USE_STRUCTURED_TPU_KWARGS:-True}"
+  GDN_FUSED_CHUNK_SIZE="${GDN_FUSED_CHUNK_SIZE-128}"
   export TT_SPLASH_USE_TOKAMAX="${TT_SPLASH_USE_TOKAMAX:-1}"
   export TT_TOKAMAX_STACKED_Q="${TT_TOKAMAX_STACKED_Q:-4}"
   export TT_TOKAMAX_FWD_EXP_SCHED="${TT_TOKAMAX_FWD_EXP_SCHED:-1}"
@@ -400,6 +418,34 @@ if [[ "${USE_GRAPH_TRAINER_OPT,,}" == "true" ]]; then
     "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.graph_trainer.graph_split.backward_partition_mode=fsdp_pipeline"
     "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.graph_trainer.graph_split.expert_all_gathers_under_splash=True"
     "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.graph_trainer.graph_split.forward_isolate_prefix=True"
+  )
+  if [[ "${USE_STRUCTURED_TPU_KWARGS,,}" == "true" ]]; then
+    if [[ -n "${GDN_FUSED_CHUNK_SIZE}" ]]; then
+      OPTIMIZATION_OVERRIDES+=(
+        "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.gdn_fused_chunk_size=${GDN_FUSED_CHUNK_SIZE}"
+      )
+    fi
+    OPTIMIZATION_OVERRIDES+=(
+      "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.splash_attention.sa_use_tokamax=$(_to_hydra_bool "${TT_SPLASH_USE_TOKAMAX}")"
+      "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.splash_attention.sa_tokamax_num_stacked_q_heads=${TT_TOKAMAX_STACKED_Q}"
+      "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.splash_attention.sa_tokamax_fwd_use_experimental_scheduler=$(_to_hydra_bool "${TT_TOKAMAX_FWD_EXP_SCHED}")"
+      "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.splash_attention.use_transposed_bwd=$(_to_hydra_bool "${TT_TOKAMAX_TBWD}")"
+      "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.splash_attention.sa_block_q_override=${TT_SPLASH_BLOCK_Q}"
+      "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.splash_attention.sa_block_kv_override=${TT_SPLASH_BLOCK_KV}"
+      "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.splash_attention.sa_max_compute_block=${TT_SPLASH_MAX_COMPUTE_BLOCK}"
+      "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.splash_attention.sa_block_q_dkv_override=${TT_SPLASH_BLOCK_Q_DKV}"
+      "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.splash_attention.sa_block_kv_dkv_override=${TT_SPLASH_BLOCK_KV_DKV}"
+      "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.splash_attention.sa_max_block=${TT_SPLASH_MAX_BLOCK}"
+      "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.graph_trainer.foreach_grad_accum=$(_to_hydra_bool "${TT_FOREACH_GRAD_ACCUM}")"
+      "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.graph_trainer.graph_split.expert_all_gathers_under_gdn=$(_to_hydra_bool "${TT_EXPERT_AG_UNDER_GDN}")"
+      "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.moe_router_vpu_gather_bwd=$(_to_hydra_bool "${TT_MOE_VPU_GATHER_BWD}")"
+      "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.moe_paired_fused_dinput=$(_to_hydra_bool "${TT_PAIRED_DINPUT}")"
+      "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.moe_bf16_combine=$(_to_hydra_bool "${TT_MOE_BF16_COMBINE}")"
+      "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.moe_reuse_inverse_perm=$(_to_hydra_bool "${TT_MOE_REUSE_INVERSE_PERM}")"
+      "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.lce_fwd_block_sizes=[${TT_LCE_FWD_BLOCKS}]"
+    )
+  fi
+  OPTIMIZATION_OVERRIDES+=(
     "++ray_kwargs.ray_init.runtime_env.env_vars.TT_SPLASH_USE_TOKAMAX='${TT_SPLASH_USE_TOKAMAX}'"
     "++ray_kwargs.ray_init.runtime_env.env_vars.TT_TOKAMAX_STACKED_Q='${TT_TOKAMAX_STACKED_Q}'"
     "++ray_kwargs.ray_init.runtime_env.env_vars.TT_TOKAMAX_FWD_EXP_SCHED='${TT_TOKAMAX_FWD_EXP_SCHED}'"
