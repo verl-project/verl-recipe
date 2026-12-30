@@ -1,6 +1,7 @@
 #!/bin/bash
 
 set -x
+set -o pipefail
 
 export LLM_AS_A_JUDGE_BASE="your llm-as-a-judge server/v1"
 export WANDB_API_KEY="your wandb key"
