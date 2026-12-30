@@ -1,0 +1,23 @@
+tools:
+  - class_name: "recipe.retool.blinkvm_sandbox_tool.CustomBlinkVMSandboxTool"
+    config:
+      template: "code-interpreter-v1"
+      rate_limit: 32
+      default_timeout: 30
+      sandbox_timeout: 300
+      allow_internet_access: false
+      create_retries: 5
+      type: native
+
+    tool_schema:
+      type: "function"
+      function:
+        name: "code_interpreter"
+        description: "A tool for executing code."
+        parameters:
+          type: "object"
+          properties:
+            code:
+              type: "string"
+              description: "The code to execute."
+          required: ["code"]
