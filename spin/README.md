@@ -97,9 +97,10 @@ The following steps outline how to set up the environment and run the SPIN recip
 
 2.  **Install verl and Dependencies:**
     ```bash
-    # Clone the verl repository and checkout the spin branch
+    # Clone verl at the required version and use this repository as its recipe folder
     cd ~
-    git clone git@github.com:volcengine/verl.git && cd verl
+    git clone https://github.com/verl-project/verl.git && cd verl && git checkout v0.6.1
+    rm -rf recipe && git clone https://github.com/verl-project/verl-recipe.git recipe
 
     # Install flash-attn (handle potential build issues)
     python3 -m uv pip install wheel packaging
