@@ -131,6 +131,10 @@ class RayDAPOTrainer(RayPPOTrainer):
         next_step_profile = False
 
         timing_raw = defaultdict(float)
+        preflight_dir = self.config.trainer.get("rollout_preflight_data_dir")
+        rollout_config = self.config.actor_rollout_ref.rollout
+        if preflight_dir and (rollout_config.get("multi_turn") or {}).get("enable"):
+            raise ValueError("The rollout preflight export supports single-turn DAPO only.")
         batch = None
         num_prompt_in_batch = 0
         num_gen_batches = 0
@@ -231,6 +235,26 @@ class RayDAPOTrainer(RayPPOTrainer):
                             )  # TODO: This will be cleared if we use multiple genenration batches
                         else:
                             new_batch.batch["token_level_rewards"] = new_batch.batch["token_level_scores"]
+
+                    if preflight_dir:
+                        acc = reward_extra_infos_dict.get("acc", [])
+                        if len(acc) != len(new_batch) or any(value not in (0, 1) for value in acc):
+                            raise ValueError("The rollout preflight export requires binary verifier acc.")
+                        lengths = compute_response_mask(new_batch).sum(-1).tolist()
+                        responses = new_batch.batch["responses"].tolist()
+                        self._log_rollout_data(
+                            new_batch,
+                            {
+                                "uid": new_batch.non_tensor_batch["uid"].tolist(),
+                                "response_token_ids": [
+                                    tokens[:length] for tokens, length in zip(responses, lengths, strict=True)
+                                ],
+                                "capture_response_length": [rollout_config.response_length] * len(responses),
+                                "acc": [int(value) for value in acc],
+                            },
+                            timing_raw,
+                            os.path.join(preflight_dir, f"batch_{num_gen_batches}"),
+                        )
 
                     if not self.config.algorithm.filter_groups.enable:
                         batch = new_batch
