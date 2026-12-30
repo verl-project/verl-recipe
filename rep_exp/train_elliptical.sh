@@ -11,7 +11,7 @@ dev_files="['$dev_path']"
 
 # Adjust things a bit for dapo-aime training since it has longer generations
 # and hence is slower and consumes more memory
-if [ ${TASK} == "dapo-with-aime24" ]; then
+if [ "${TASK}" = "dapo-with-aime24" ]; then
     TEST_FREQ=10
     SAVE_FREQ=10
     TRAIN_BATCH_SIZE=512
