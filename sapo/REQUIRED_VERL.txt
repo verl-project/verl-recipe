@@ -1,0 +1,6 @@
+UPSTREAM=https://github.com/verl-project/verl.git
+MODE=pinned_tag
+TAG=v0.10.0
+COMMIT=769b3e600203af5257caad7b7cdb4588b75e4e2e
+PIP_INSTALL=pip install 'verl[verl-core]==0.10.0'
+NOTES=Uses the synchronous V1 trainer and TransferQueue. Install the matching FSDP and vLLM stack for training.
