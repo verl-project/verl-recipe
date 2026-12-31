@@ -1,0 +1,68 @@
+hydra:
+  searchpath:
+    - pkg://verl.trainer.config
+
+defaults:
+  - ppo_trainer
+  - _self_
+
+data:
+  train_files: ~/data/gsm8k/train.parquet
+  val_files: ~/data/gsm8k/test.parquet
+  train_batch_size: 8
+  filter_overlong_prompts: true
+  max_prompt_length: 512
+  max_response_length: 512
+  seed: 42
+
+actor_rollout_ref:
+  model:
+    path: Qwen/Qwen2.5-0.5B-Instruct
+  actor:
+    ppo_mini_batch_size: 8
+    optim:
+      lr: 1.0e-6
+  rollout:
+    name: vllm
+    tensor_model_parallel_size: 1
+    n: 2
+    temperature: 1.0
+    top_p: 1.0
+    top_k: -1
+
+critic:
+  enable: false
+
+algorithm:
+  adv_estimator: grpo
+
+transfer_queue:
+  enable: true
+
+trainer:
+  use_v1: true
+  v1:
+    trainer_mode: sync
+  project_name: verl_scout
+  experiment_name: qwen_gsm8k
+  logger: [console]
+  n_gpus_per_node: 1
+  total_epochs: 1
+  total_training_steps: 5
+  val_before_train: false
+  resume_mode: disable
+
+scout:
+  teacher_model: Qwen/Qwen2.5-1.5B-Instruct
+  teacher_lr: 1.0e-6
+  teacher_refresh_interval: 2
+  off_policy_buffer_size: 256
+  min_reward: 1.0
+  refresh_batch_size: 2
+  grpo_group_size: 4
+  opd_kl_coef: 1.0
+  opd_loss_mode: reverse_kl
+  advantage_clip: 5.0
+  prefix_ratio_start: 0.1
+  prefix_ratio_end: 0.8
+  seed: 42
