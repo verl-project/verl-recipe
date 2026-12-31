@@ -1,0 +1,67 @@
+defaults:
+  - ppo_trainer
+  - _self_
+
+hydra:
+  searchpath:
+    - pkg://verl.trainer.config
+
+algorithm:
+  adv_estimator: grpo
+
+data:
+  train_batch_size: 256
+  max_prompt_length: 512
+  max_response_length: 1024
+  filter_overlong_prompts: true
+  truncation: left
+
+actor_rollout_ref:
+  actor:
+    optim:
+      lr: 1.0e-6
+      lr_warmup_steps: 3
+      weight_decay: 0.1
+    clip_ratio_low: 0.2
+    clip_ratio_high: 0.28
+    clip_ratio_c: 10.0
+    ppo_mini_batch_size: 64
+    ppo_micro_batch_size_per_gpu: 8
+    use_kl_loss: true
+    kl_loss_coef: 0.001
+    kl_loss_type: low_var_kl
+    fsdp_config:
+      param_offload: true
+      optimizer_offload: true
+  ref:
+    log_prob_micro_batch_size_per_gpu: 8
+  rollout:
+    name: vllm
+    n: 8
+    tensor_model_parallel_size: 2
+    gpu_memory_utilization: 0.8
+    log_prob_micro_batch_size_per_gpu: 8
+    calculate_log_probs: true
+    enable_prefix_caching: false
+    agent:
+      agent_loop_manager_class: generate_cache.agent_loop.GenCacheManager
+      agent_loop_config_path: generate_cache/config/agent.yaml
+
+trainer:
+  gen_cache:
+    use_gen_cache: false
+    save_path: history_data
+    reuse_factor: 0.1
+    reuse_max_len: ${data.max_response_length}
+    p_abs_thresh: null
+    staleness_beta: 0.0
+    max_staleness_steps: 0
+    dry_run: false
+  logger: [console, tensorboard]
+  project_name: GenCache
+  experiment_name: qwen3-8b-gsm8k
+  nnodes: 1
+  n_gpus_per_node: 16
+  test_freq: 5
+  total_epochs: 4
+  resume_mode: disable

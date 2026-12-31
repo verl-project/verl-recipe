@@ -1,0 +1,2 @@
+- name: gen_cache
+  _target_: generate_cache.agent_loop.GenCacheAgent
