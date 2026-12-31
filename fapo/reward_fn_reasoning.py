@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import json
 import logging
 import os
@@ -81,17 +82,28 @@ async def generate_aiohttp(router_address: str, prompt_ids: list[int], sampling_
     }
     url = f"http://{router_address}/generate"
     try:
-        session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None))
-        async with session.post(url, json=payload) as resp:
-            output = await resp.text()
-            try:
-                output = json.loads(output)
-                return output
-            except Exception:
-                logger.error(f"Failed to parse JSON response: {output}")
-                return {}
-    finally:
-        await session.close()
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None)) as session:
+            async with session.post(url, json=payload) as resp:
+                resp.raise_for_status()
+                return json.loads(await resp.text())
+    except (aiohttp.ClientError, asyncio.TimeoutError, json.JSONDecodeError, UnicodeDecodeError):
+        return {}
+
+
+def parse_genrm_verification(grm_outputs, decode_fn) -> str:
+    """Classify the final boxed step index without inferring correctness from absent evidence."""
+    if not isinstance(grm_outputs, dict) or not grm_outputs.get("output_ids"):
+        return "missing"
+
+    response = decode_fn(grm_outputs["output_ids"], skip_special_tokens=True)
+    boxed = last_boxed_only_string(response)
+    if boxed is None:
+        return "unparseable"
+    try:
+        step = int(remove_boxed(boxed))
+    except ValueError:
+        return "unparseable"
+    return "verified_correct" if step == -1 else "flawed"
 
 
 async def compute_score_fapo(
@@ -101,18 +113,24 @@ async def compute_score_fapo(
     extra_info: dict,
     reward_router_address: str,
     reward_model_tokenizer: PreTrainedTokenizer,
+    unknown_verification_penalty: float = 0.0,
 ):
-    """Compute the reward score for FAPO."""
+    """Subtract unknown_verification_penalty only for missing or unparseable GenRM verdicts."""
     loop = get_event_loop()
 
     question, split = extra_info["question"], extra_info["split"]
     correct, pred = await loop.run_in_executor(None, lambda: verify(solution_str, ground_truth))
     reward_score = 1.0 if correct else -1.0
-    is_flawed_positive = False
-
-    # for test set or incorrect solution, directly return the reward score
+    result = {
+        "score": reward_score,
+        "acc": correct,
+        "pred": pred,
+        "is_flawed_positive": False,
+        "grm_status": "skipped",
+        "grm_verified": False,
+    }
     if split == "test" or not correct:
-        return {"score": reward_score, "acc": correct, "pred": pred, "is_flawed_positive": is_flawed_positive}
+        return result
 
     grm_prompt = FAPO_GENRM_TEMPLATE.format(
         problem=question,
@@ -132,18 +150,14 @@ async def compute_score_fapo(
         prompt_ids=grm_prompt_ids,
         sampling_params=GRM_SAMPLING_PARAMS,
     )
-    grm_response_ids = grm_outputs.get("output_ids", None)
-    if grm_response_ids is not None:
-        grm_response = await loop.run_in_executor(
-            None, lambda: reward_model_tokenizer.decode(grm_response_ids, skip_special_tokens=True)
-        )
-        try:
-            err_location = remove_boxed(last_boxed_only_string(grm_response))
-            is_flawed_positive = int(err_location) != -1
-        except Exception:
-            is_flawed_positive = False
+    status = await loop.run_in_executor(None, parse_genrm_verification, grm_outputs, reward_model_tokenizer.decode)
+    result["grm_status"] = status
+    result["grm_verified"] = status in ("verified_correct", "flawed")
+    if status == "flawed":
+        result["is_flawed_positive"] = True
+        result["score"] -= FLAWED_REWARD_PENALTY
+    elif status in ("missing", "unparseable"):
+        logger.warning("GenRM verification %s; applying penalty %s", status, unknown_verification_penalty)
+        result["score"] -= unknown_verification_penalty
 
-        if is_flawed_positive:
-            reward_score -= FLAWED_REWARD_PENALTY
-
-    return {"score": reward_score, "acc": correct, "pred": pred, "is_flawed_positive": is_flawed_positive}
+    return result
