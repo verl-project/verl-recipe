@@ -1,0 +1,5 @@
+UPSTREAM=https://github.com/verl-project/verl.git
+MODE=pinned_commit
+COMMIT=5444681aca8382dab4839aa9dfced1d44dcd6893
+PIP_INSTALL=pip install verl@git+https://github.com/verl-project/verl.git@5444681aca8382dab4839aa9dfced1d44dcd6893
+GIT_SETUP=git clone https://github.com/verl-project/verl.git && cd verl && git checkout 5444681aca8382dab4839aa9dfced1d44dcd6893
