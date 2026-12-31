@@ -1,0 +1,77 @@
+hydra:
+  searchpath:
+    - pkg://verl.trainer.config
+
+defaults:
+  - ppo_trainer
+  - _self_
+
+sapo:
+  # Qwen2.5 text-only example. Reserve two unused output coordinates, in positive/negative order.
+  value_token_ids: [151646, 151647]
+  value_temperature: 1.0
+  return_scale: 1.0
+  gamma: ${algorithm.gamma}
+  lam: ${algorithm.lam}
+  normalize_advantages: true
+  clip_ratio: ${actor_rollout_ref.actor.clip_ratio}
+  value_clip: 0.2
+  q_clip: 0.2
+  value_coef: 0.1
+  sarsa_coef: 0.1
+
+algorithm:
+  adv_estimator: sapo_turn_gae
+  gamma: 1.0
+  lam: 0.95
+  use_kl_in_reward: false
+
+critic:
+  enable: false
+
+data:
+  train_batch_size: 32
+  max_prompt_length: 1024
+  max_response_length: 2048
+
+actor_rollout_ref:
+  model:
+    model_type: sapo_lm
+    external_lib: sapo.engine
+    path: Qwen/Qwen2.5-1.5B-Instruct
+    use_remove_padding: true
+    use_fused_kernels: false
+  actor:
+    ppo_mini_batch_size: 16
+    ppo_max_token_len_per_gpu: 4096
+    clip_ratio: 0.2
+    use_kl_loss: false
+    entropy_coeff: 0.0
+    optim:
+      lr: 1.0e-6
+  rollout:
+    name: vllm
+    n: 1
+    tensor_model_parallel_size: 1
+    temperature: 1.0
+    top_p: 1.0
+    top_k: -1
+    calculate_log_probs: false
+    log_prob_max_token_len_per_gpu: 4096
+    agent:
+      default_agent_loop: tool_agent
+    multi_turn:
+      enable: true
+      max_assistant_turns: 4
+      function_tool_path: sapo/tools.py
+
+transfer_queue:
+  enable: true
+
+trainer:
+  v1:
+    trainer_mode: sync
+  project_name: verl-sapo
+  experiment_name: qwen2_5-tool-agent
+  logger: [console]
+  n_gpus_per_node: 1
