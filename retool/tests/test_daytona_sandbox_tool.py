@@ -5,17 +5,19 @@ arguments to the real SDK signature. Run from the directory that contains ``reci
 """
 
 import asyncio
-import importlib.util
 import inspect
+from importlib.metadata import version
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from packaging.version import Version
 from recipe.retool import daytona_sandbox_tool as dst
 
 RETOOL = Path(__file__).resolve().parents[1]
-SDK2 = importlib.util.find_spec("daytona.v2") is not None
-needs_sdk2 = pytest.mark.skipif(not SDK2, reason="needs Daytona SDK 2.x")
+SDK_VERSION = Version(version("daytona"))
+SUPPORTS_V2 = SDK_VERSION >= Version("2.20")
+needs_v2 = pytest.mark.skipif(not SUPPORTS_V2, reason="needs Daytona SDK 2.20+")
 
 
 @pytest.fixture(autouse=True)
@@ -86,18 +88,18 @@ def test_tool_config_path_entry_point(config_file):
     from verl.tools.utils.tool_registry import initialize_tools_from_config
 
     expected = "v2" if "v2" in config_file else "v0"
-    if expected == "v2" and not SDK2:
-        with pytest.raises(ImportError, match="api_version='v2' requires Daytona SDK 2.12"):
+    if expected == "v2" and not SUPPORTS_V2:
+        with pytest.raises(ImportError, match=r"api_version='v2' requires Daytona SDK 2\.20"):
             initialize_tools_from_config(str(RETOOL / config_file))
         return
     (tool,) = initialize_tools_from_config(str(RETOOL / config_file))
     assert type(tool).__name__ == "CustomDaytonaSandboxTool"
     assert tool._api_version == expected
-    if SDK2:
+    if SDK_VERSION.major == 2:
         assert type(tool._daytona).__module__.startswith(f"daytona.{expected}.")
 
 
-@needs_sdk2
+@needs_v2
 def test_v2_create_execute_release_round_trip(monkeypatch):
     tool = make_tool(api_version="v2")
     sandbox, seen = patch_v2(monkeypatch, tool)
@@ -120,7 +122,7 @@ def test_v2_create_execute_release_round_trip(monkeypatch):
         "idle_expiry_seconds": 900,
         "on_idle_timeout": "delete",
     }
-    assert kwargs["wait_seconds"] == 60
+    assert kwargs["wait_seconds"] == kwargs["create_timeout_seconds"] == 60
     assert sandbox.calls[0] == ("run_code", "print(1+1)", {"language": "python", "timeout": 30})
     assert sandbox.calls[1] == ("delete", {"timeout": 60})
     assert response.text == "2\n"
@@ -128,16 +130,17 @@ def test_v2_create_execute_release_round_trip(monkeypatch):
     assert tool._sandboxes == {} and tool._instance_dict == {}
 
 
-@needs_sdk2
+@needs_v2
 def test_v2_lifetime_is_capped_without_idle_expiry(monkeypatch):
-    tool = make_tool(api_version="v2", auto_stop_interval=0, auto_delete_interval=45)
+    tool = make_tool(api_version="v2", auto_stop_interval=0, auto_delete_interval=45, create_timeout=17)
     _, seen = patch_v2(monkeypatch, tool)
     asyncio.run(tool.create())
     ((_, kwargs),) = seen["create"]
+    assert kwargs["wait_seconds"] == kwargs["create_timeout_seconds"] == 17
     assert kwargs["lifecycle_policy"] == {"timeout_seconds": 2700, "on_timeout": "delete"}
 
 
-@needs_sdk2
+@needs_v2
 def test_v2_execute_with_envs_runs_in_an_isolated_kernel(monkeypatch):
     tool = make_tool(api_version="v2")
     sandbox, _ = patch_v2(monkeypatch, tool)
@@ -152,33 +155,37 @@ def test_v2_execute_with_envs_runs_in_an_isolated_kernel(monkeypatch):
     assert sandbox.calls[0] == ("run_code", "print(1+1)", run_kwargs)
 
 
-@needs_sdk2
+@needs_v2
 @pytest.mark.parametrize("delete_error", [None, TimeoutError("delete timed out")])
 def test_v2_unstarted_sandbox_is_deleted_and_raises(monkeypatch, delete_error):
     from daytona.v2 import AsyncSandbox
 
     tool = make_tool(api_version="v2")
-    sandbox = FakeSandbox(AsyncSandbox, state="error", delete_error=delete_error)
-    sandbox.error = "image pull failed"
+    sandbox = FakeSandbox(AsyncSandbox, state="queued", delete_error=delete_error)
     patch_v2(monkeypatch, tool, sandbox=sandbox)
-    with pytest.raises(RuntimeError, match="sb-1 is 'error', not started: image pull failed"):
+    with pytest.raises(RuntimeError, match="sb-1 is 'queued', not started"):
         asyncio.run(tool.create())
     assert sandbox.calls == [("delete", {"timeout": 60})]
     assert tool._sandboxes == {}
 
 
-@needs_sdk2
-def test_v2_refused_create_is_not_replayed(monkeypatch):
-    from daytona.v2 import LimitExceededError
+@needs_v2
+@pytest.mark.parametrize("error", ["limit", "queue_timeout"])
+def test_v2_refused_create_is_not_replayed(monkeypatch, error):
+    from daytona.v2 import LimitExceededError, QueueTimeoutError
 
+    exc = {
+        "limit": LimitExceededError("max_concurrent_sandboxes"),
+        "queue_timeout": QueueTimeoutError("sb-1", "error", reason="queue_timed_out", operation="create"),
+    }[error]
     tool = make_tool(api_version="v2")
-    sandbox, seen = patch_v2(monkeypatch, tool, create_error=LimitExceededError("max_concurrent_sandboxes"))
-    with pytest.raises(LimitExceededError):
+    sandbox, seen = patch_v2(monkeypatch, tool, create_error=exc)
+    with pytest.raises(type(exc)):
         asyncio.run(tool.create())
     assert len(seen["create"]) == 1 and sandbox.calls == []
 
 
-@needs_sdk2
+@needs_v2
 def test_failed_release_delete_is_logged_not_raised(monkeypatch, caplog):
     from daytona.v2 import AsyncSandbox
 
@@ -194,7 +201,7 @@ def test_failed_release_delete_is_logged_not_raised(monkeypatch, caplog):
     assert tool._sandboxes == {} and tool._instance_dict == {}
 
 
-@needs_sdk2
+@needs_v2
 @pytest.mark.parametrize("error", ["request_timeout", "connection", "cancelled"])
 def test_v2_failed_or_cancelled_create_deletes_committed_sandbox(monkeypatch, error):
     from daytona.v2 import SandboxCreateConnectionError, SandboxCreateRequestTimeoutError
@@ -214,7 +221,7 @@ def test_v2_failed_or_cancelled_create_deletes_committed_sandbox(monkeypatch, er
     assert tool._sandboxes == {}
 
 
-@needs_sdk2
+@needs_v2
 @pytest.mark.parametrize(
     "reason, error, expected",
     [
@@ -238,7 +245,7 @@ def test_v2_execute_reports_early_end_and_traceback(monkeypatch, reason, error, 
     assert metrics["had_error"] and metrics["stderr_chars"] == 0
 
 
-@needs_sdk2
+@needs_v2
 def test_cancelled_release_still_deletes(monkeypatch):
     from daytona.v2 import AsyncSandbox
 
@@ -266,7 +273,7 @@ def test_cancelled_release_still_deletes(monkeypatch):
     assert sandbox.calls == [("delete", {"timeout": 60})]
 
 
-@needs_sdk2
+@needs_v2
 @pytest.mark.parametrize(
     "config, env, message",
     [
@@ -292,14 +299,14 @@ def test_unknown_api_version_is_rejected():
         make_tool(api_version="V2")
 
 
-@needs_sdk2
+@needs_v2
 def test_v2_explicit_endpoint_is_accepted(monkeypatch):
     monkeypatch.setenv("DAYTONA_API_URL", "https://legacy.example")
     monkeypatch.setenv("DAYTONA_V2_API_URL", "https://v2.example")
     assert make_tool(api_version="v2")._api_version == "v2"
 
 
-@needs_sdk2
+@pytest.mark.skipif(SDK_VERSION.major != 2, reason="needs Daytona SDK 2.x")
 def test_project_id_reaches_the_client(monkeypatch):
     monkeypatch.setenv("DAYTONA_PROJECT_ID", "ambient")
     assert make_tool(project_id="chosen")._root._config.project_id == "chosen"

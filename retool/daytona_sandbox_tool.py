@@ -51,21 +51,17 @@ def _load_async_daytona_sdk(api_version: str):
     the SDK 2.x namespace to select on the root client (None for SDK 0.x, whose root is the v0 client).
     """
     v0_hint = "`pip install 'daytona>=0.210,<1'` or `pip install 'daytona[v0-sdk]>=2,<3'`"
-    v2_hint = "Daytona SDK 2.12+: `pip install 'daytona>=2.12,<3'`"
+    v2_hint = "Daytona SDK 2.20+: `pip install 'daytona>=2.20,<3'`"
     try:
         from daytona import AsyncDaytona, DaytonaConfig
+
+        if api_version == "v2":
+            from daytona.v2 import QueueTimeoutError  # noqa: F401 - added in SDK 2.20
+
+            return AsyncDaytona, DaytonaConfig, None, "v2"
     except ImportError as exc:
         hint = v2_hint if api_version == "v2" else v0_hint
         raise ImportError(f"api_version={api_version!r} requires {hint}.") from exc
-
-    if api_version == "v2":
-        try:
-            from daytona.v2 import AsyncSandbox
-        except ImportError as exc:
-            raise ImportError(f"api_version='v2' requires {v2_hint}.") from exc
-        if not hasattr(AsyncSandbox, "run_code"):
-            raise ImportError(f"api_version='v2' requires {v2_hint}; this v2 sandbox has no run_code.")
-        return AsyncDaytona, DaytonaConfig, None, "v2"
 
     try:  # SDK 0.x: the root client is the v0 client.
         from daytona import CreateSandboxFromSnapshotParams
@@ -227,6 +223,7 @@ class CustomDaytonaSandboxTool(BaseTool):
         lifecycle = {"timeout_seconds": int(self._auto_delete_interval * 60), "on_timeout": "delete"}
         if idle_seconds := int(self._auto_stop_interval * 60):
             lifecycle |= {"idle_expiry_seconds": idle_seconds, "on_idle_timeout": "delete"}
+        create_timeout = int(self._create_timeout)
         create_args = {
             "name": name,
             "env": self._env_vars or None,
@@ -234,16 +231,16 @@ class CustomDaytonaSandboxTool(BaseTool):
             "lifecycle_policy": lifecycle,
             # The full instance id, not the name-derived key, so short-name collisions never share a sandbox.
             "idempotency_key": instance_id,
-            "wait_seconds": int(self._create_timeout),
+            "wait_seconds": create_timeout,
+            "create_timeout_seconds": create_timeout,
         }
         try:
             sandbox = await self._daytona.create(self._image, **create_args)
         except (SandboxCreateRequestTimeoutError, SandboxCreateConnectionError, asyncio.CancelledError):
-            # These can end after the API committed the sandbox; any other error is a definite refusal,
-            # and replaying it could create a sandbox that was never there.
+            # Replay only when the request may have committed without returning a handle.
             await asyncio.shield(self._delete_v2_committed(create_args))
             raise
-        # v2 create returns instead of raising when its wait ends early or the sandbox errors.
+        # The SDK can return a handle while the sandbox is still queued or booting. Deleting cancels the create.
         if sandbox.state != "started":
             failure = f"Daytona v2 sandbox {sandbox.id} is {sandbox.state!r}, not started: {sandbox.error}"
             await self._delete_quietly(sandbox)
