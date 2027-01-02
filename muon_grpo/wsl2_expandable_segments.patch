@@ -1,0 +1,13 @@
+--- a/verl/utils/distributed/device.py	2026-12-30 09:54:01.000000000 +0000
++++ b/verl/utils/distributed/device.py	2026-12-30 21:00:11.789852488 +0000
+@@ -142,6 +142,10 @@
+     Args:
+         enable: If True, enable expandable segments. If False, disable them.
+     """
++    # WSL2 can reject the GPU virtual-memory calls behind expandable segments ("CUDA driver error: unknown error"
++    # at the next allocation), so they stay off there.
++    if enable and "microsoft" in platform.release().lower():
++        return
+     get_platform().set_allocator_settings(f"expandable_segments:{enable}")
+ 
+ 

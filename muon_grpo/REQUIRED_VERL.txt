@@ -1,0 +1,13 @@
+# muon_grpo — rolling; exact commits refreshed from this workspace
+UPSTREAM=https://github.com/verl-project/verl.git
+MODE=rolling
+BRANCH=main
+# Exact upstream verl commit this file was refreshed against (core library).
+VERL_COMMIT=be6529b29c719143df920c3779a75481583677f1
+PIP_INSTALL=pip install verl@git+https://github.com/verl-project/verl.git@be6529b29c719143df920c3779a75481583677f1
+GIT_SETUP=git clone https://github.com/verl-project/verl.git && cd verl && git checkout be6529b29c719143df920c3779a75481583677f1 && git submodule update --init --recursive recipe
+# Recipe submodule snapshot at the same verl checkout (see `git ls-tree HEAD recipe` in verl).
+RECIPE_SUBMODULE_COMMIT=e7f889574b8301cc0f0fc1d57c6d67f31ffeb689
+RECIPE_FOLDER=muon_grpo
+NOTES=Run with the uv extras vllm, veomni and math from verl's committed uv.lock (the launch script does this).
+REFRESH=Recompute: (cd verl && git rev-parse HEAD); (cd verl && git ls-tree HEAD recipe)
